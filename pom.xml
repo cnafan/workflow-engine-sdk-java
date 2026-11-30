@@ -121,6 +121,12 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-compiler-plugin</artifactId>
                     <version>3.13.0</version>
+                    <configuration>
+                        <!-- Spring Framework 6.1 no longer falls back to debug-info
+                             parameter names: keep reflection names available for
+                             @RequestParam/@PathVariable binding. -->
+                        <parameters>true</parameters>
+                    </configuration>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
