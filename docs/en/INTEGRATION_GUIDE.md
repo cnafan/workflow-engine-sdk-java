@@ -36,7 +36,7 @@ the application, then injects `sdk.observe()` into every participating SDK.
 </dependency>
 ```
 
-Version `0.1.1` is published to Maven Central. The repository currently builds `0.1.0-SNAPSHOT`.
+Version `0.0.1-rc.1` is published to Maven Central.
 
 ## 4. Quick Start
 
@@ -168,9 +168,8 @@ try {
 }
 ```
 
-The Observability SDK has not yet been published to Maven Central. CI installs its development
-version from the OpenAN source repository before building this project. A consuming application
-must either install the same source revision locally or use the published coordinate once available.
+The Observability SDK is published to Maven Central. Maven resolves
+`net.openan:observability-sdk:0.0.1-rc.1` during normal dependency resolution.
 The host owns the `ObservabilitySdk` lifecycle; the engine receives only `sdk.observe()`.
 The workflow-engine dependency uses the OTLP/gRPC exporter and does not include the HTTP/
 protobuf sender. Keep the default `grpc` protocol (or set `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`).
