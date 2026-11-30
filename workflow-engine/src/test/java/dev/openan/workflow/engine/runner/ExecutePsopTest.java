@@ -272,8 +272,10 @@ class ExecutePsopTest {
   // 断言点: 关闭标志 + 后续行为
   // 防回归: 若对应行为被改变，本用例失败
   @Test
-  void cancellationWhileOnFinishIsPendingStillClosesExactlyOnce() {
+  void cancellationWhileOnFinishIsPendingStillClosesExactlyOnce() throws Exception {
     var finish = new CompletableFuture<Void>();
+    var finishStarted = new java.util.concurrent.CountDownLatch(1);
+    var closeReceived = new java.util.concurrent.CountDownLatch(1);
     var closes = new AtomicInteger();
     var execution =
         ExecutePsop.builder()
@@ -284,12 +286,21 @@ class ExecutePsopTest {
                 new EventCallback() {
                   @Override
                   public void onEvent(String type, Map<String, Object> data) {
-                    if (EventType.CLOSE.equals(type)) closes.incrementAndGet();
+                    if (EventType.CLOSE.equals(type)) {
+                      closes.incrementAndGet();
+                      closeReceived.countDown();
+                    }
                   }
                 })
-            .onFinish((result, events) -> finish)
+            .onFinish(
+                (result, events) -> {
+                  finishStarted.countDown();
+                  return finish;
+                })
             .execute();
+    assertTrue(finishStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
     assertTrue(execution.cancel(true));
+    assertTrue(closeReceived.await(5, java.util.concurrent.TimeUnit.SECONDS));
     assertEquals(1, closes.get());
     finish.complete(null);
     assertEquals(1, closes.get());
