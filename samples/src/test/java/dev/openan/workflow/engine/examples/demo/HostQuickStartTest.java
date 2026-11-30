@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.a2aproject.sdk.spec.AgentCard;
 import org.junit.jupiter.api.Test;
 
 class HostQuickStartTest {
@@ -74,5 +75,80 @@ class HostQuickStartTest {
     assertTrue(result.isSuccess(), result.getError());
     assertEquals(1, sent.get());
     assertTrue(result.getStepOutputs().get("aggregate").toString().contains("diagnosis"));
+  }
+
+  @Test
+  void mainRejectsArgumentListsThatAreNotRegistryAgentAndCredentials() {
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class, () -> HostQuickStart.main(new String[] {"only-one"}));
+    assertEquals("Expected: registry-url agent-name credentials-json", error.getMessage());
+    assertThrows(IllegalArgumentException.class, () -> HostQuickStart.main(new String[0]));
+  }
+
+  @Test
+  void loadCardsConvertsRegistryJsonMapsIntoTypedAgentCards() throws Exception {
+    Map<String, Object> card =
+        Map.of(
+            "name", "Registry Agent",
+            "description", "test",
+            "provider", Map.of("organization", "test", "url", ""),
+            "version", "1.0.0",
+            "capabilities",
+                Map.of(
+                    "streaming",
+                    true,
+                    "pushNotifications",
+                    false,
+                    "extendedAgentCard",
+                    false,
+                    "extensions",
+                    List.of()),
+            "defaultInputModes", List.of("text/plain"),
+            "defaultOutputModes", List.of("text/plain"),
+            "skills",
+                List.of(
+                    Map.of("id", "test", "name", "test", "description", "test", "tags", List.of())),
+            "supportedInterfaces",
+                List.of(
+                    Map.of(
+                        "protocolBinding",
+                        "HTTP+JSON",
+                        "protocolVersion",
+                        "1.0",
+                        "url",
+                        "https://127.0.0.1:29999",
+                        "tenant",
+                        "")));
+    String payload =
+        new com.fasterxml.jackson.databind.ObjectMapper()
+            .writeValueAsString(Map.of("agentCards", List.of(card)));
+    com.sun.net.httpserver.HttpServer registry =
+        com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+    registry.createContext(
+        "/rest/v1/registry-center/agent-cards",
+        exchange -> {
+          byte[] bytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().set("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, bytes.length);
+          try (var out = exchange.getResponseBody()) {
+            out.write(bytes);
+          }
+        });
+    registry.start();
+    try {
+      var registryClient =
+          new dev.openan.workflow.engine.registry.RegistryClient(
+              "http://127.0.0.1:" + registry.getAddress().getPort(),
+              dev.openan.workflow.engine.registry.HttpAuthProvider.bearer(() -> "test-token"));
+
+      List<AgentCard> cards = HostQuickStart.loadCards(registryClient);
+
+      assertEquals(1, cards.size());
+      assertEquals("Registry Agent", cards.get(0).name());
+      assertEquals("HTTP+JSON", cards.get(0).supportedInterfaces().get(0).protocolBinding());
+    } finally {
+      registry.stop(0);
+    }
   }
 }

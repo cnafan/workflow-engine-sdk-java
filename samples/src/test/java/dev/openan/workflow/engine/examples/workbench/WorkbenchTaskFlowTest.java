@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.openan.workflow.engine.client.A2ATExtension;
+import dev.openan.workflow.engine.examples.testsupport.OfflineA2ATLlmClient;
 import dev.openan.workflow.engine.model.ExecutionResult;
 import dev.openan.workflow.engine.model.StepType;
 import dev.openan.workflow.engine.model.Workflow;
@@ -239,5 +240,117 @@ class WorkbenchTaskFlowTest {
       assertEquals(1, closes.get());
     }
     assertEquals(1, closes.get());
+  }
+
+  @Test
+  void blankTaskTPromptPayloadIsRejectedEvenWhenTheKeyIsPresent() {
+    WorkbenchTaskInputParser parser = parserReturningFilledData();
+
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                parser.parse("task", Map.of(A2ATExtension.TASK_T.uri(), "   ")));
+
+    assertTrue(error.getMessage().contains("canonical Task-T prompt payload"));
+  }
+
+  @Test
+  void malformedTemplateUriMetadataIsRejected() {
+    WorkbenchTaskInputParser parser = parserReturningFilledData();
+    for (String invalid : List.of("", "   ", "not-a-template-uri")) {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  parser.parse(
+                      "task",
+                      Map.of(
+                          A2ATExtension.TASK_T.uri(),
+                          "rendered prompt",
+                          MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                          invalid)));
+      assertTrue(error.getMessage().contains("templateUri"), invalid);
+    }
+  }
+
+  @Test
+  void otherTemplatesAreRejectedEvenWhenWellFormed() {
+    WorkbenchTaskInputParser parser = parserReturningFilledData();
+
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                parser.parse(
+                    "task",
+                    Map.of(
+                        A2ATExtension.TASK_T.uri(),
+                        "rendered prompt",
+                        MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                        StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT.uri())));
+
+    assertTrue(error.getMessage().contains("private-line complaint template"));
+  }
+
+  @Test
+  void validatorOutputWithoutParametersIsRejected() {
+    WorkbenchTaskInputParser parser =
+        new WorkbenchTaskInputParser((prompt, schema, templateUri) -> new FilledParamData(Map.of()));
+
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                parser.parse(
+                    "task",
+                    Map.of(
+                        A2ATExtension.TASK_T.uri(),
+                        "rendered prompt",
+                        MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                        StandardTemplates.PRIVATE_LINE_COMPLAINT.uri())));
+
+    assertTrue(error.getMessage().contains("did not contain validated complaint parameters"));
+  }
+
+  @Test
+  void sdkValidatingParserRequiresAnEnvPathAndRejectsBlankValues() {
+    assertThrows(IllegalStateException.class, () -> WorkbenchTaskInputParser.fromEnv(null));
+    assertThrows(IllegalStateException.class, () -> WorkbenchTaskInputParser.fromEnv("  "));
+  }
+
+  @Test
+  void fromEnvBuildsAWorkingSdkValidatorForTheOfflineTestRuntime() throws Exception {
+    var sdk =
+        dev.openan.workflow.engine.examples.util.A2ATInitialization.create(
+            () ->
+                new net.openan.a2at.sdk.client.A2ATClient(
+                    java.nio.file.Path.of(OfflineA2ATLlmClient.envPath())));
+    var generated =
+        sdk.generateTaskPromptFromDataWithSchema(
+            dev.openan.workflow.engine.examples.demo.SpnCasePrompts.privateLineComplaintData(),
+            dev.openan.workflow.engine.examples.demo.SpnCasePrompts.privateLineComplaintSchema(),
+            StandardTemplates.PRIVATE_LINE_COMPLAINT.uri());
+
+    WorkbenchTaskInputParser parser =
+        WorkbenchTaskInputParser.fromEnv(OfflineA2ATLlmClient.envPath());
+    WorkbenchTaskInputParser.ParsedTask parsed =
+        parser.parse("创建专线业务投诉诊断任务", generated.buildMetadataContent());
+
+    assertEquals(
+        StandardTemplates.PRIVATE_LINE_COMPLAINT.uri(), parsed.templateUri().uri());
+    assertTrue(
+        parsed
+            .parameters()
+            .get("任务对象")
+            .toString()
+            .contains("P781-"));
+  }
+
+  private static WorkbenchTaskInputParser parserReturningFilledData() {
+    return new WorkbenchTaskInputParser(
+        (prompt, schema, templateUri) ->
+            new FilledParamData(
+                Map.of("任务对象", "接入端口名称：P781-x", "任务上下文", "OSS侧事件流水号：event-1")));
   }
 }

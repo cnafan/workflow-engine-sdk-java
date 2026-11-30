@@ -22,8 +22,7 @@ package dev.openan.workflow.engine.examples.workbench;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpServer;
-import dev.openan.workflow.engine.registry.HttpAuthProvider;
-import dev.openan.workflow.engine.registry.HttpResponseException;
+import dev.openan.workflow.engine.registry.HttpAuthProvider;import dev.openan.workflow.engine.registry.HttpResponseException;
 import dev.openan.workflow.engine.registry.HttpServiceException;
 import dev.openan.workflow.engine.registry.TlsPolicy;
 import java.net.InetSocketAddress;
@@ -120,6 +119,25 @@ class WorkbenchCenterAccessTest {
     assertEquals(3, orchestrator.resolveWorkflow("intent").workflow().getSteps().size());
     assertThrows(
         Exception.class, () -> orchestrator("http://127.0.0.1:1", false).resolveWorkflow("intent"));
+  }
+
+  @Test
+  void convenienceConstructorsDelegateToTheExplicitCenterAccessForm() {
+    // The published convenience constructors keep agent-transport credentials and TLS separate
+    // from the center; all of them must construct without contacting anything.
+    var fourArg =
+        new WorkbenchOrchestrator("http://127.0.0.1:1", null, false, null);
+    var fiveArg =
+        new WorkbenchOrchestrator(
+            "http://127.0.0.1:1", null, false, null,
+            (dev.openan.workflow.engine.client.A2AJavaClientRuntime) null);
+    var sixArg =
+        new WorkbenchOrchestrator(
+            "http://127.0.0.1:1", null, false, null, null,
+            (dev.openan.workflow.engine.client.AuthProvider) null);
+    assertNotNull(fourArg);
+    assertNotNull(fiveArg);
+    assertNotNull(sixArg);
   }
 
   private static final String HOSTLESS =

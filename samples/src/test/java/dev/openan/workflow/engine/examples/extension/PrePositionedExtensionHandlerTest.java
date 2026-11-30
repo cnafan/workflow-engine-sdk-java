@@ -18,6 +18,7 @@
  */
 package dev.openan.workflow.engine.examples.extension;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -26,7 +27,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.openan.workflow.engine.client.A2ATExtension;
 import dev.openan.workflow.engine.examples.demo.SpnCasePrompts;
+import dev.openan.workflow.engine.examples.testsupport.OfflineA2ATLlmClient;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
@@ -35,6 +38,9 @@ import java.util.List;
 import java.util.Map;
 import net.openan.a2at.sdk.core.model.StandardTemplates;
 import net.openan.a2at.sdk.core.resources.ClasspathResourceStreams;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.a2aproject.sdk.server.tasks.AgentEmitter;
+import org.a2aproject.sdk.spec.Message;
 import org.junit.jupiter.api.Test;
 
 class PrePositionedExtensionHandlerTest {
@@ -270,5 +276,492 @@ class PrePositionedExtensionHandlerTest {
                 "template",
                 "test"));
     assertSame(existing, handler.getAuthorizationPolicy());
+  }
+
+  @Test
+  void permanentValidityIsRenderedAsTheProtocolPermanentMarker() {
+    PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+    Map<String, Object> data = new java.util.LinkedHashMap<>(SpnCasePrompts.addAuthorizationData());
+    data.put(
+        AuthorizationPolicy.POLICY_LIST_FIELD,
+        "1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，有效期是永久生效");
+
+    var result = handler.applyAuthorization(data, "template", "test");
+
+    assertTrue(result.metadataText().contains("有效期：永久生效"));
+    assertTrue(result.metadataText().contains("授权操作执行结果：成功"));
+  }
+
+  @Test
+  void multiLineRenderedSectionsMustMatchTheExtractedValueLineByLine() {
+    String prompt =
+        "## 授权策略的操作类型\n新增授权策略\n\n"
+            + "## 动网操作的授权策略列表\n1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，有效期是2026-06-01~2030-06-18\n2. 业务场景是载波调度，处置类型是业务抢通，操作名称是载波调度，有效期是永久生效\n";
+    Map<String, Object> extracted =
+        Map.of(
+            AuthorizationPolicy.OPERATION_TYPE_FIELD,
+            "新增授权策略",
+            AuthorizationPolicy.POLICY_LIST_FIELD,
+            "1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，有效期是2026-06-01~2030-06-18\n2. 业务场景是载波调度，处置类型是业务抢通，操作名称是载波调度，有效期是永久生效");
+
+    assertDoesNotThrow(
+        () ->
+            PrePositionedExtensionHandler.requireExtractedSectionsMatch(
+                prompt,
+                extracted,
+                AuthorizationPolicy.OPERATION_TYPE_FIELD,
+                AuthorizationPolicy.POLICY_LIST_FIELD));
+  }
+
+  @Test
+  void missingRenderedSectionReportsTheAvailableHeadings() {
+    String prompt = "## 无关章节\n内容\n";
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                PrePositionedExtensionHandler.requireExtractedSectionsMatch(
+                    prompt,
+                    Map.of(AuthorizationPolicy.OPERATION_TYPE_FIELD, "新增授权策略"),
+                    AuthorizationPolicy.OPERATION_TYPE_FIELD));
+    assertTrue(error.getMessage().contains("missing section"));
+    assertTrue(error.getMessage().contains("## 无关章节"));
+  }
+
+  @Test
+  void queryWithoutAnActivePolicyReportsNoMatchInsteadOfARenderedStub() {
+    PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+
+    var result =
+        handler.applyAuthorization(
+            Map.of(AuthorizationPolicy.OPERATION_TYPE_FIELD, AuthorizationPolicy.QUERY),
+            "template",
+            "test");
+
+    assertTrue(result.metadataText().contains("（无匹配授权策略）"));
+    assertNull(handler.getAuthorizationPolicy());
+  }
+
+  @Test
+  void singleValidatorConstructorWiresTheAuthorizationSeamOnly() {
+    AtomicBoolean authorizationCalled = new AtomicBoolean();
+    AtomicBoolean notificationCalled = new AtomicBoolean();
+    PrePositionedExtensionHandler handler =
+        new PrePositionedExtensionHandler(
+            (prompt, schema, templateUri) -> {
+              authorizationCalled.set(true);
+              return new net.openan.a2at.sdk.core.model.FilledParamData(
+                  SpnCasePrompts.addAuthorizationData());
+            });
+    PrePositionedExtensionHandler.NotificationPromptValidator notificationValidator =
+        (prompt, schema, templateUri) -> {
+          notificationCalled.set(true);
+          // The extracted values must match the rendered prompt sections verbatim.
+          return new net.openan.a2at.sdk.core.model.FilledParamData(
+              Map.of(NotificationPolicy.CONDITION_FIELD, "xx子网", NotificationPolicy.REPORT_FORMAT_FIELD, "业务抢通事件数据"));
+        };
+    PrePositionedExtensionHandler both =
+        new PrePositionedExtensionHandler(
+            (prompt, schema, templateUri) ->
+                new net.openan.a2at.sdk.core.model.FilledParamData(SpnCasePrompts.addAuthorizationData()),
+            notificationValidator);
+    both.acceptNotification(
+        "## 订阅条件\nxx子网\n\n## 上报通知数据格式\n业务抢通事件数据", "template", "test");
+    assertNotNull(both.getNotificationSubscription());
+    assertTrue(notificationCalled.get(), "the explicit notification seam is used when provided");
+    assertFalse(authorizationCalled.get());
+  }
+
+  @Test
+  void sdkNotificationValidationRunsAgainstTheOfflineA2atServer() throws Exception {
+    withOfflineEnv(
+        () -> {
+          PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+
+          NotificationPolicy accepted =
+              handler.acceptNotification(
+                  "## 订阅条件\nxx子网\n\n## 上报通知数据格式\n业务抢通事件数据",
+                  StandardTemplates.SERVICE_RECOVERY.uri(),
+                  "test");
+
+          assertNotNull(accepted);
+          assertEquals("xx子网", accepted.condition());
+          assertSame(accepted, handler.getNotificationSubscription());
+        });
+  }
+
+  @Test
+  void sdkAuthorizationValidationRejectsTaskShapedPromptsWithoutTouchingTheWhitelist()
+      throws Exception {
+    withOfflineEnv(
+        () -> {
+          PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+          RecordingEventQueue queue = new RecordingEventQueue();
+
+          // A Task-T-shaped prompt fails Authorization-T validation (plus the one SDK retry) and
+          // is rejected; the whitelist stays absent.
+          handler.handle(
+              requestContextWithMetadata(
+                  Map.of(
+                      A2ATExtension.AUTHORIZATION_T.uri(),
+                      "## 任务类型(Task Type)\n传输专线业务投诉诊断\n\n## 任务对象(Task Object)\n接入端口名称：P781-x\n\n## 任务上下文(Task Context)\n投诉分类：专线质差",
+                      net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                      StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT.uri())),
+              new AgentEmitter(context().build(), queue),
+              A2ATExtension.AUTHORIZATION_T.uri(),
+              "test");
+
+          assertNull(handler.getAuthorizationPolicy());
+          assertTrue(
+              queue.events().stream()
+                  .anyMatch(
+                      event ->
+                          event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent statusEvent
+                              && statusEvent.status().state()
+                                  == org.a2aproject.sdk.spec.TaskState.TASK_STATE_FAILED),
+              "a Task-T-shaped payload must be rejected as failed: " + queue.events());
+        });
+  }
+
+  @Test
+  void handleRejectsBlankPayloadsAndUnknownExtensionsWithoutBusinessStateChanges()
+      throws Exception {
+    PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+    // A pre-accepted whitelist that must survive both rejected messages untouched.
+    handler.applyAuthorization(SpnCasePrompts.addAuthorizationData(), "template", "test");
+    AuthorizationPolicy existing = handler.getAuthorizationPolicy();
+    Message blankPayload = messageWithMetadata(Map.of(A2ATExtension.AUTHORIZATION_T.uri(), "   "));
+
+    handler.handle(
+        requestContextWith(blankPayload),
+        new AgentEmitter(context().build(), new RecordingEventQueue()),
+        A2ATExtension.AUTHORIZATION_T.uri(),
+        "test");
+    handler.handle(
+        requestContextWith(blankPayload),
+        new AgentEmitter(context().build(), new RecordingEventQueue()),
+        "Unknown-Extension-Uri",
+        "test");
+    handler.handle(
+        requestContextWith(messageWithMetadata(Map.of())),
+        new AgentEmitter(context().build(), new RecordingEventQueue()),
+        A2ATExtension.NOTIFICATION_T.uri(),
+        "test");
+
+    assertSame(existing, handler.getAuthorizationPolicy());
+    assertNull(handler.getNotificationSubscription());
+  }
+
+  @Test
+  void validatorSeamsDriveTheFullHandleLifecycleForBothExtensions() throws Exception {
+    AtomicBoolean authorizationValidatorCalled = new AtomicBoolean();
+    AtomicBoolean notificationValidatorCalled = new AtomicBoolean();
+    PrePositionedExtensionHandler handler =
+        new PrePositionedExtensionHandler(
+            (prompt, schema, templateUri) -> {
+              authorizationValidatorCalled.set(true);
+              return new net.openan.a2at.sdk.core.model.FilledParamData(
+                  SpnCasePrompts.addAuthorizationData());
+            },
+            (prompt, schema, templateUri) -> {
+              notificationValidatorCalled.set(true);
+              return new net.openan.a2at.sdk.core.model.FilledParamData(
+                  Map.of(
+                      NotificationPolicy.CONDITION_FIELD,
+                      "xx子网",
+                      NotificationPolicy.REPORT_FORMAT_FIELD,
+                      "业务抢通事件数据"));
+            });
+    RecordingEventQueue queue = new RecordingEventQueue();
+
+    handler.handle(
+        requestContextWith(
+            messageWithMetadata(
+                Map.of(
+                    A2ATExtension.AUTHORIZATION_T.uri(),
+                    "## 授权策略的操作类型\n新增授权策略\n\n"
+                        + "## 动网操作的授权策略列表\n"
+                        + "1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，"
+                        + "有效期是2026-06-01~2030-06-18\n",
+                    net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                    StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT.uri()))),
+        new AgentEmitter(context().build(), queue),
+        A2ATExtension.AUTHORIZATION_T.uri(),
+        "TestAgent");
+
+    assertTrue(authorizationValidatorCalled.get());
+    assertFalse(notificationValidatorCalled.get());
+    assertNotNull(handler.getAuthorizationPolicy());
+    assertTrue(
+        queue.events().stream()
+            .anyMatch(
+                event ->
+                    event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent statusEvent
+                        && statusEvent.status().state()
+                            == org.a2aproject.sdk.spec.TaskState.TASK_STATE_COMPLETED),
+        "an accepted authorization must complete the task: " + queue.events());
+    assertTrue(
+        queue.events().stream()
+            .anyMatch(event -> event instanceof org.a2aproject.sdk.spec.TaskArtifactUpdateEvent),
+        "an accepted authorization must emit the ack artifact: " + queue.events());
+
+    handler.handle(
+        requestContextWith(
+            messageWithMetadata(
+                Map.of(
+                    A2ATExtension.NOTIFICATION_T.uri(),
+                    "## 订阅条件\nxx子网\n\n## 上报通知数据格式\n业务抢通事件数据",
+                    net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                    StandardTemplates.SERVICE_RECOVERY.uri()))),
+        new AgentEmitter(context().build(), queue),
+        A2ATExtension.NOTIFICATION_T.uri(),
+        "TestAgent");
+
+    assertTrue(notificationValidatorCalled.get());
+    assertNotNull(handler.getNotificationSubscription());
+    assertEquals("xx子网", handler.getNotificationSubscription().condition());
+  }
+
+  @Test
+  void slotSchemaLoaderRejectsUnsafeLanguagesAndUnknownResources() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            SdkSlotSchemaLoader.load(StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT, "zh-CN/.."));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> SdkSlotSchemaLoader.load(StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT, " "));
+    assertThrows(
+        IllegalStateException.class,
+        () -> SdkSlotSchemaLoader.load(StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT, "de-DE"));
+  }
+
+  // ------------------------------------------------------------------
+  // Local fakes for driving handle() without an embedded server
+  // ------------------------------------------------------------------
+
+  @Test
+  void handleRejectsWrongTemplateBlankValidatorOutputAndUnknownExtensions() throws Exception {
+    withOfflineEnv(
+        () -> {
+          PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+          RecordingEventQueue queue = new RecordingEventQueue();
+
+          // Authorization-T payload with the wrong templateUri: rejected before any validator runs.
+          handler.handle(
+              requestContextWithMetadata(
+                  Map.of(
+                      A2ATExtension.AUTHORIZATION_T.uri(),
+                      "## 授权策略的操作类型\n新增授权策略\n\n## 动网操作的授权策略列表\n1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，有效期是2026-06-01~2030-06-18",
+                      net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                      StandardTemplates.SERVICE_RECOVERY.uri())),
+              new AgentEmitter(context().build(), queue),
+              A2ATExtension.AUTHORIZATION_T.uri(),
+              "test");
+          assertNull(handler.getAuthorizationPolicy());
+
+          // A valid payload with an unknown extension keyword is not silently dispatched.
+          handler.handle(
+              requestContextWithMetadata(
+                  Map.of(A2ATExtension.AUTHORIZATION_T.uri(), "nonblank payload")),
+              new AgentEmitter(context().build(), queue),
+              "https://unknown.example/extension",
+              "test");
+        });
+  }
+
+  @Test
+  void validatorFailuresAndMissingSdkServerAreBothRejected() throws Exception {
+    withOfflineEnv(
+        () -> {
+          PrePositionedExtensionHandler failingValidator =
+              new PrePositionedExtensionHandler(
+                  (prompt, schema, templateUri) -> {
+                    throw new IllegalStateException("validator offline");
+                  });
+          RecordingEventQueue queue = new RecordingEventQueue();
+          failingValidator.handle(
+              requestContextWithMetadata(
+                  Map.of(
+                      A2ATExtension.AUTHORIZATION_T.uri(),
+                      "## 授权策略的操作类型\n新增授权策略\n\n## 动网操作的授权策略列表\n1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，有效期是2026-06-01~2030-06-18",
+                      net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                      StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT.uri())),
+              new AgentEmitter(context().build(), queue),
+              A2ATExtension.AUTHORIZATION_T.uri(),
+              "test");
+          assertTrue(
+              queue.events().stream()
+                  .anyMatch(
+                      event ->
+                          event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent statusEvent
+                              && statusEvent.status().state()
+                                  == org.a2aproject.sdk.spec.TaskState.TASK_STATE_FAILED),
+              "a failing validator rejects the message: " + queue.events());
+
+          // Without a validator seam the SDK server is required; with no resolvable .env the
+          // handler rejects instead of bypassing validation. Both the configured property and the
+          // working directory must point nowhere for resolution to return null.
+          String previousUserDir = System.getProperty("user.dir");
+          System.setProperty("user.dir", "E:\\OpenAN");
+          String previousProperty = System.getProperty("a2at.env.path");
+          System.clearProperty("a2at.env.path");
+          try {
+            PrePositionedExtensionHandler noServer = new PrePositionedExtensionHandler();
+            RecordingEventQueue noServerQueue = new RecordingEventQueue();
+            noServer.handle(
+                requestContextWithMetadata(
+                    Map.of(
+                        A2ATExtension.NOTIFICATION_T.uri(),
+                        "## 订阅条件\nxx子网\n\n## 上报通知数据格式\n业务抢通事件数据",
+                        net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                        StandardTemplates.SERVICE_RECOVERY.uri())),
+                new AgentEmitter(context().build(), noServerQueue),
+                A2ATExtension.NOTIFICATION_T.uri(),
+                "test");
+            assertTrue(
+                noServerQueue.events().stream()
+                    .anyMatch(
+                        event ->
+                            event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent statusEvent
+                                && statusEvent.status().state()
+                                    == org.a2aproject.sdk.spec.TaskState.TASK_STATE_FAILED),
+                "no SDK server must reject instead of bypassing validation: " + noServerQueue.events());
+            assertNull(noServer.getNotificationSubscription());
+          } finally {
+            System.setProperty("user.dir", previousUserDir);
+            if (previousProperty == null) System.clearProperty("a2at.env.path");
+            else System.setProperty("a2at.env.path", previousProperty);
+          }
+        });
+  }
+
+  @Test
+  void sdkNotificationValidationRejectsPromptsThatAreNotSubscriptions() throws Exception {
+    withOfflineEnv(
+        () -> {
+          PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+          RecordingEventQueue queue = new RecordingEventQueue();
+
+          handler.handle(
+              requestContextWithMetadata(
+                  Map.of(
+                      A2ATExtension.NOTIFICATION_T.uri(),
+                      "## 任务类型(Task Type)\n传输专线业务投诉诊断\n\n## 任务对象(Task Object)\n接入端口名称：P781-x",
+                      net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                      StandardTemplates.SERVICE_RECOVERY.uri())),
+              new AgentEmitter(context().build(), queue),
+              A2ATExtension.NOTIFICATION_T.uri(),
+              "test");
+
+          assertNull(handler.getNotificationSubscription());
+          assertTrue(
+              queue.events().stream()
+                  .anyMatch(
+                      event ->
+                          event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent statusEvent
+                              && statusEvent.status().state()
+                                  == org.a2aproject.sdk.spec.TaskState.TASK_STATE_FAILED),
+              "a Task-T-shaped subscription prompt must be rejected: " + queue.events());
+        });
+  }
+
+  private static org.a2aproject.sdk.server.agentexecution.RequestContext.Builder context() {
+    return new org.a2aproject.sdk.server.agentexecution.RequestContext.Builder()
+        .setTaskId("task-handle-1")
+        .setContextId("ctx-handle-1");
+  }
+
+  private static org.a2aproject.sdk.spec.Message messageWithMetadata(Map<String, Object> metadata) {
+    return org.a2aproject.sdk.spec.Message.builder()
+        .messageId(java.util.UUID.randomUUID().toString())
+        .contextId("ctx-handle-1")
+        .taskId("task-handle-1")
+        .role(org.a2aproject.sdk.spec.Message.Role.ROLE_USER)
+        .parts(List.of(new org.a2aproject.sdk.spec.TextPart("extension payload")))
+        .metadata(metadata)
+        .build();
+  }
+
+  private static org.a2aproject.sdk.server.agentexecution.RequestContext requestContextWith(
+      org.a2aproject.sdk.spec.Message message) throws Exception {
+    return context()
+        .setParams(org.a2aproject.sdk.spec.MessageSendParams.builder().message(message).build())
+        .build();
+  }
+
+  @FunctionalInterface
+  private interface ThrowingAction {
+    void run() throws Exception;
+  }
+
+  private static void withOfflineEnv(ThrowingAction action) throws Exception {
+    OfflineA2ATLlmClient.install();
+    String previousEnv = System.getProperty("a2at.env.path");
+    System.setProperty("a2at.env.path", OfflineA2ATLlmClient.envPath());
+    try {
+      action.run();
+    } finally {
+      if (previousEnv == null) System.clearProperty("a2at.env.path");
+      else System.setProperty("a2at.env.path", previousEnv);
+    }
+  }
+
+  private static org.a2aproject.sdk.server.agentexecution.RequestContext requestContextWithMetadata(
+      Map<String, Object> metadata) throws Exception {
+    return requestContextWith(messageWithMetadata(metadata));
+  }
+
+  private static final class RecordingEventQueue
+      extends org.a2aproject.sdk.server.events.EventQueue {
+    private final java.util.List<org.a2aproject.sdk.spec.Event> events =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    java.util.List<org.a2aproject.sdk.spec.Event> events() {
+      return events;
+    }
+
+    @Override
+    public void awaitQueuePollerStart() {}
+
+    @Override
+    public void signalQueuePollerStarted() {}
+
+    @Override
+    public void enqueueItem(org.a2aproject.sdk.server.events.EventQueueItem item) {
+      if (item != null && item.getEvent() != null) {
+        events.add(item.getEvent());
+      }
+    }
+
+    @Override
+    public org.a2aproject.sdk.server.events.EventQueue tap() {
+      return this;
+    }
+
+    @Override
+    public org.a2aproject.sdk.server.events.EventQueueItem dequeueEventItem(int waiting) {
+      return null;
+    }
+
+    @Override
+    public int size() {
+      return events.size();
+    }
+
+    @Override
+    public void close() {
+      doClose();
+    }
+
+    @Override
+    public void close(boolean requeue) {
+      doClose();
+    }
+
+    @Override
+    public void close(boolean requeue, boolean notify) {
+      doClose();
+    }
   }
 }

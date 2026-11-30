@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.ListTasksResult;
 import org.a2aproject.sdk.spec.AgentCard;
@@ -67,6 +68,86 @@ class StaleTaskCleanerTest {
     assertEquals(1, report.becameTerminal());
   }
 
+  @Test
+  void constructorRejectsCleanupBoundsOutsideTheDocumentedRange() {
+    assertThrows(
+        IllegalArgumentException.class, () -> new StaleTaskCleaner(0, 10), "pageSize < 1 is invalid");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new StaleTaskCleaner(101, 10),
+        "pageSize > 100 is invalid");
+    assertThrows(
+        IllegalArgumentException.class, () -> new StaleTaskCleaner(10, 0), "maxTasks < 1 is invalid");
+  }
+
+  @Test
+  void listingMoreActiveTasksThanTheConfiguredLimitFailsFast() {
+    FakeClient client = new FakeClient();
+    client.tasks.add(task("working-1", TaskState.TASK_STATE_WORKING));
+    client.tasks.add(task("working-2", TaskState.TASK_STATE_WORKING));
+
+    IllegalStateException error =
+        assertThrows(
+            IllegalStateException.class,
+            () -> new StaleTaskCleaner(100, 1).cleanup(client, List.of(agentCard())));
+
+    assertTrue(error.getMessage().contains("limit exceeded"));
+  }
+
+  @Test
+  void repeatedPageTokensFailFastInsteadOfLoopingForever() {
+    FakeClient client = new FakeClient();
+    client.tasks.add(task("waiting", TaskState.TASK_STATE_INPUT_REQUIRED));
+    client.nextPageToken = "cursor-1";
+
+    IllegalStateException error =
+        assertThrows(
+            IllegalStateException.class,
+            () -> new StaleTaskCleaner(100, 10).cleanup(client, List.of(agentCard())));
+
+    assertTrue(error.getMessage().contains("repeated page token"));
+  }
+
+  @Test
+  void cancellationReportingANonCanceledStateFallsBackToQueryingTheTask() {
+    FakeClient client = new FakeClient();
+    client.tasks.add(task("racing", TaskState.TASK_STATE_WORKING));
+    client.cancelResultState = TaskState.TASK_STATE_COMPLETED;
+
+    var report = new StaleTaskCleaner(100, 10).cleanup(client, List.of(agentCard()));
+
+    assertEquals(1, report.listed());
+    assertEquals(0, report.canceled());
+    assertEquals(1, report.becameTerminal());
+  }
+
+  @Test
+  void queryFailureDuringCancellationIsRethrownWithTheOriginalErrorSuppressed() {
+    FakeClient client = new FakeClient();
+    client.tasks.add(task("racing", TaskState.TASK_STATE_WORKING));
+    client.failCancellation = true;
+    client.failQuery = true;
+
+    CompletionException error =
+        assertThrows(
+            CompletionException.class,
+            () -> new StaleTaskCleaner(100, 10).cleanup(client, List.of(agentCard())));
+
+    assertEquals(1, error.getSuppressed().length, "the query failure is attached, not lost");
+  }
+
+  @Test
+  void nonTerminalQueryResultRethrowsTheOriginalCancellationError() {
+    FakeClient client = new FakeClient();
+    client.tasks.add(task("racing", TaskState.TASK_STATE_WORKING));
+    client.failCancellation = true;
+    client.queryResultState = TaskState.TASK_STATE_SUBMITTED;
+
+    assertThrows(
+        CompletionException.class,
+        () -> new StaleTaskCleaner(100, 10).cleanup(client, List.of(agentCard())));
+  }
+
   private static AgentCard agentCard() {
     return new WorkbenchAgentCatalog().load().get(0);
   }
@@ -83,12 +164,18 @@ class StaleTaskCleanerTest {
     private final List<Task> tasks = new ArrayList<>();
     private final List<String> canceledTaskIds = new ArrayList<>();
     private boolean failCancellation;
+    private boolean failQuery;
+    private String nextPageToken;
+    private TaskState cancelResultState = TaskState.TASK_STATE_CANCELED;
+    private TaskState queryResultState = TaskState.TASK_STATE_COMPLETED;
 
     @Override
     public CompletableFuture<ListTasksResult> listTasks(String agentName, ListTasksParams params) {
+      List<Task> page =
+          tasks.stream().filter(task -> task.status().state() == params.status()).toList();
       return CompletableFuture.completedFuture(
-          new ListTasksResult(
-              tasks.stream().filter(task -> task.status().state() == params.status()).toList()));
+          // ListTasksResult requires pageSize == tasks.size(); the cleaner reads nextPageToken only.
+          new ListTasksResult(page, page.size(), page.size(), nextPageToken));
     }
 
     @Override
@@ -97,12 +184,15 @@ class StaleTaskCleanerTest {
         return CompletableFuture.failedFuture(new IllegalStateException("already terminal"));
       }
       canceledTaskIds.add(taskId);
-      return CompletableFuture.completedFuture(result(task(taskId, TaskState.TASK_STATE_CANCELED)));
+      return CompletableFuture.completedFuture(result(task(taskId, cancelResultState)));
     }
 
     @Override
     public CompletableFuture<SendMessageResult> getTask(String agentName, String taskId) {
-      return CompletableFuture.completedFuture(result(task(taskId, TaskState.TASK_STATE_COMPLETED)));
+      if (failQuery) {
+        return CompletableFuture.failedFuture(new IllegalStateException("query unavailable"));
+      }
+      return CompletableFuture.completedFuture(result(task(taskId, queryResultState)));
     }
 
     private static SendMessageResult result(Task task) {

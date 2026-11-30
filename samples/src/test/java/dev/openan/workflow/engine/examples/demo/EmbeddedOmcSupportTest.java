@@ -32,6 +32,24 @@ class EmbeddedOmcSupportTest {
     assertTrue(EmbeddedOmcSupport.enabled(new String[] {"--a2a.embedded-omc-enabled=true"}, false));
     assertThrows(IllegalArgumentException.class,
         () -> EmbeddedOmcSupport.enabled(new String[] {"--a2a.embedded-omc-enabled=treu"}, true));
+    assertThrows(IllegalArgumentException.class,
+        () -> EmbeddedOmcSupport.enabled(new String[] {"--a2a.embedded-omc-enabled="}, true),
+        "a blank flag value is a typo, not a default");
+  }
+
+  @Test
+  void cardsWithoutInterfacesCannotServeAsEmbeddedTargets() throws Exception {
+    var mapper = new com.fasterxml.jackson.databind.ObjectMapper()
+        .registerModule(new AgentCardJacksonModule());
+    var stripped = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(
+        getClass().getResourceAsStream("/agentcard/spn_domain_agent_city1.json"));
+    stripped.put("supportedInterfaces", mapper.createArrayNode());
+    var card = mapper.treeToValue(stripped, AgentCard.class);
+    assertTrue(card.supportedInterfaces().isEmpty());
+
+    IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+        () -> EmbeddedOmcSupport.validateTargets(List.of(card)));
+    assertTrue(error.getMessage().contains("has no interface"));
   }
 
   @Test

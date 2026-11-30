@@ -36,11 +36,13 @@ import dev.openan.workflow.engine.model.Workflow;
 import dev.openan.workflow.engine.model.WorkflowStep;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,6 +53,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import org.a2aproject.sdk.spec.Artifact;
+import org.a2aproject.sdk.spec.DataPart;
+import org.a2aproject.sdk.spec.TextPart;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -355,6 +360,17 @@ class ExecutionReporterContentTest {
         .path("data");
   }
 
+  private static JsonNode taskEvent(
+      LinkedBlockingQueue<JsonNode> events, String taskId, String eventName)
+      throws InterruptedException {
+    return awaitMatching(
+            events,
+            event ->
+                event.path("type").asText().endsWith(eventName)
+                    && event.path("data").path("task_id").asText().equals(taskId))
+        .path("data");
+  }
+
   @Test
   void contentIsTruncatedToTheFieldBudget() throws Exception {
     String longText = "故".repeat(5000);
@@ -502,6 +518,237 @@ class ExecutionReporterContentTest {
     }
   }
 
+  @Test
+  void aRequestWithoutTaskTPayloadIsSummarizedFromItsReadableParts(@TempDir Path spool)
+      throws Exception {
+    var received = new LinkedBlockingQueue<JsonNode>();
+    HttpServer http = stubCenter(received);
+    http.start();
+    try (var reporter =
+        new ExecutionReporter(
+            URI.create("http://127.0.0.1:" + http.getAddress().getPort() + "/events"),
+            "test-key",
+            "urn:openan:host:content-test",
+            spool,
+            ContentCapture.all())) {
+      ExecutionReporter.Run run = beginRun(reporter);
+      assertNotNull(run);
+      run.observe("task_request", identity("diagnose", 0, "task-1"));
+      // A request whose business payload lives in plain parts, not in a Task-T envelope.
+      var request =
+          new MessageContent(
+              List.of(new TextPart("plain part text"), new DataPart(Map.of("city", "City1"))),
+              Map.of(),
+              Set.of());
+      run.observe("agent_request", with(identity("diagnose", 0, "task-1"), "content", request));
+      run.finish("succeeded");
+      assertTrue(reporter.awaitDelivery(Duration.ofSeconds(30)));
+
+      JsonNode sent =
+          awaitMatching(
+              received,
+              event ->
+                  "sent".equals(event.path("data").path("interaction").path("phase").asText()));
+      String input = sent.path("data").path("input_summary").asText();
+      assertTrue(input.contains("plain part text"), input);
+      assertTrue(input.contains("City1"), input);
+    } finally {
+      http.stop(0);
+    }
+  }
+
+  @Test
+  void theAnswerTextFallsBackToTheMessageThenTheArtifactTaskTPayload(@TempDir Path spool)
+      throws Exception {
+    var received = new LinkedBlockingQueue<JsonNode>();
+    HttpServer http = stubCenter(received);
+    http.start();
+    try (var reporter =
+        new ExecutionReporter(
+            URI.create("http://127.0.0.1:" + http.getAddress().getPort() + "/events"),
+            "test-key",
+            "urn:openan:host:content-test",
+            spool,
+            ContentCapture.all())) {
+      ExecutionReporter.Run run = beginRun(reporter);
+      assertNotNull(run);
+      run.observe("task_request", identity("diagnose", 0, "task-1"));
+      // Task metadata is blank, so the Task-T payload is read from the message metadata.
+      run.observe(
+          "agent_response",
+          with(
+              identity("diagnose", 0, "task-1"),
+              "receivedMessages",
+              List.of(
+                  new ReceivedMessage(
+                      new MessageContent(
+                          List.of(new TextPart("status")),
+                          Map.of(A2ATExtension.TASK_T.uri(), "from message metadata"),
+                          Set.of()),
+                      Map.of(),
+                      List.of()))));
+      run.observe("task_response", with(identity("diagnose", 0, "task-1"), "success", true));
+      run.observe("task_request", identity("merge", 0, "task-2"));
+      // Neither task nor message metadata carries Task-T, so the artifacts are joined.
+      run.observe(
+          "agent_response",
+          with(
+              identity("merge", 0, "task-2"),
+              "receivedMessages",
+              List.of(
+                  new ReceivedMessage(
+                      null,
+                      Map.of(),
+                      List.of(
+                          new Artifact(
+                              "a1",
+                              "report",
+                              null,
+                              List.of(new TextPart("payload")),
+                              Map.of(A2ATExtension.TASK_T.uri(), "from artifact metadata"),
+                              List.of()))))));
+      run.observe("task_response", with(identity("merge", 0, "task-2"), "success", true));
+      run.finish("succeeded");
+      assertTrue(reporter.awaitDelivery(Duration.ofSeconds(30)));
+
+      assertEquals(
+          "from message metadata",
+          taskEvent(received, "task-1", "task.finished.v1").path("summary").asText());
+      assertEquals(
+          "from artifact metadata",
+          taskEvent(received, "task-2", "task.finished.v1").path("summary").asText());
+    } finally {
+      http.stop(0);
+    }
+  }
+
+  @Test
+  void outputValuesThatAreNotJsonShapedAreDroppedFromTheRecord(@TempDir Path spool)
+      throws Exception {
+    var received = new LinkedBlockingQueue<JsonNode>();
+    HttpServer http = stubCenter(received);
+    http.start();
+    try (var reporter =
+        new ExecutionReporter(
+            URI.create("http://127.0.0.1:" + http.getAddress().getPort() + "/events"),
+            "test-key",
+            "urn:openan:host:content-test",
+            spool,
+            ContentCapture.all())) {
+      ExecutionReporter.Run run = beginRun(reporter);
+      assertNotNull(run);
+      run.observe("task_request", identity("diagnose", 0, "task-1"));
+      // An opaque handle and a non-finite number cannot cross the wire and must not break it.
+      run.observe(
+          "task_response",
+          with(
+              identity("diagnose", 0, "task-1"),
+              "success",
+              true,
+              "outputs",
+              List.of(
+                  Map.of(
+                      "conclusion",
+                      "fault on City1",
+                      "handle",
+                      new Object(),
+                      "ratio",
+                      Double.NaN))));
+      run.finish("succeeded");
+      assertTrue(reporter.awaitDelivery(Duration.ofSeconds(30)));
+
+      JsonNode outputs =
+          taskEvent(received, "task-1", "task.finished.v1").path("result").path("outputs");
+      assertEquals("fault on City1", outputs.path("conclusion").asText());
+      assertFalse(outputs.has("handle"), "an opaque value is not reportable");
+      assertFalse(outputs.has("ratio"), "a non-finite number is not reportable");
+    } finally {
+      http.stop(0);
+    }
+  }
+
+  @Test
+  void theOutputKeysConstructorsReportOnlyTheNamedKeys(@TempDir Path spool) throws Exception {
+    var endpoint = URI.create("http://127.0.0.1:1/events");
+    String executionId = UUID.randomUUID().toString();
+    try (var reporter =
+        new ExecutionReporter(
+            endpoint, "test-key", "urn:openan:host:content-test", spool, Set.of("conclusion"))) {
+      ExecutionReporter.Run run = beginRun(reporter, executionId);
+      assertNotNull(run);
+      observeCompletedTask(run);
+    }
+    JsonNode finished = awaitSpoolEvent(spool, executionId, "task.finished");
+    assertEquals(
+        "fault on City1",
+        finished.path("data").path("result").path("outputs").path("conclusion").asText());
+    assertFalse(
+        finished.path("data").path("result").path("outputs").has("unlisted"),
+        "a key outside the whitelist stays out");
+    assertFalse(finished.path("data").path("result").has("summary"));
+
+    // The same contract through the constructor that takes a caller-built client.
+    String secondId = UUID.randomUUID().toString();
+    try (var reporter =
+        new ExecutionReporter(
+            endpoint,
+            "test-key",
+            "urn:openan:host:content-test",
+            spool,
+            Set.of("conclusion"),
+            HttpClient.newHttpClient())) {
+      ExecutionReporter.Run run = beginRun(reporter, secondId);
+      assertNotNull(run);
+      observeCompletedTask(run);
+    }
+    JsonNode second = awaitSpoolEvent(spool, secondId, "task.finished");
+    assertEquals(
+        "fault on City1",
+        second.path("data").path("result").path("outputs").path("conclusion").asText());
+    assertFalse(
+        second.path("data").path("result").path("outputs").has("unlisted"),
+        "a key outside the whitelist stays out");
+  }
+
+  private static void observeCompletedTask(ExecutionReporter.Run run) {
+    run.observe("task_request", identity("diagnose", 0, "task-1"));
+    run.observe(
+        "task_response",
+        with(
+            identity("diagnose", 0, "task-1"),
+            "success",
+            true,
+            "outputs",
+            List.of(Map.of("conclusion", "fault on City1", "unlisted", "not approved"))));
+    run.finish("succeeded");
+  }
+
+  private static JsonNode awaitSpoolEvent(Path spool, String executionId, String kind)
+      throws Exception {
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    while (System.nanoTime() < deadline) {
+      List<JsonNode> events = queuedSpoolEvents(spool);
+      for (JsonNode event : events) {
+        if (event.path("subject").asText().equals(executionId)
+            && event.path("type").asText().endsWith("." + kind + ".v1")) {
+          return event;
+        }
+      }
+      Thread.sleep(50);
+    }
+    throw new AssertionError("no " + kind + " event was queued for " + executionId);
+  }
+
+  private static List<JsonNode> queuedSpoolEvents(Path spool) throws Exception {
+    var events = new ArrayList<JsonNode>();
+    try (var files = Files.walk(spool)) {
+      for (Path file : files.filter(path -> path.toString().endsWith(".json")).toList()) {
+        events.add(JSON.readTree(Files.readAllBytes(file)));
+      }
+    }
+    return events;
+  }
+
   private String captureSummary(ContentCapture capture, String text) throws Exception {
     var received = new LinkedBlockingQueue<JsonNode>();
     HttpServer http = stubCenter(received);
@@ -624,5 +871,94 @@ class ExecutionReporterContentTest {
       skipped.forEach(received::add);
     }
     throw new AssertionError("Expected observation event was not delivered");
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // The size guard's own contract: what it trims, in which order, and what always survives.
+  // -----------------------------------------------------------------------------------------------
+
+  /** An event shaped like the writer builds it, with room for the test to add content. */
+  private static Map<String, Object> eventWith(Map<String, Object> data) {
+    var event = new LinkedHashMap<String, Object>();
+    event.put("specversion", "1.0");
+    event.put("id", UUID.randomUUID().toString());
+    event.put("source", "urn:openan:host:content-test");
+    event.put("type", "dev.openan.workflow.task.finished.v1");
+    event.put("subject", "execution-1");
+    event.put("seq", "3");
+    event.put("data", data);
+    return event;
+  }
+
+  @Test
+  void aResultSummaryBeyondTheFieldCapIsTrimmedWhenTheEventIsOversized() throws Exception {
+    var data = new LinkedHashMap<String, Object>();
+    data.put("task_id", "task-1");
+    var result = new LinkedHashMap<String, Object>();
+    result.put("summary", "x".repeat(65_000));
+    result.put("outputs", Map.of("conclusion", "ok"));
+    data.put("result", result);
+
+    byte[] payload = ContentCapture.fitToLimit(eventWith(data));
+
+    assertTrue(payload.length <= ContentCapture.EVENT_BYTES_GUARD, "the event must fit");
+    JsonNode trimmed = JSON.readTree(payload).path("data").path("result");
+    assertEquals(ContentCapture.SUMMARY_FIELD_LIMIT, trimmed.path("summary").asText().length());
+    assertEquals("ok", trimmed.path("outputs").path("conclusion").asText());
+    assertEquals("task-1", JSON.readTree(payload).path("data").path("task_id").asText());
+  }
+
+  @Test
+  void smallOutputsAreDroppedWholeWhenTheEventIsOversized() throws Exception {
+    var outputs = new LinkedHashMap<String, Object>();
+    for (int i = 0; i < 25; i++) {
+      // Each value is small enough not to be bulk, but together they exceed the event budget.
+      outputs.put("metric-" + i, "v".repeat(4000));
+    }
+    var data = new LinkedHashMap<String, Object>();
+    data.put("task_id", "task-1");
+    var result = new LinkedHashMap<String, Object>();
+    result.put("outputs", outputs);
+    data.put("result", result);
+
+    byte[] payload = ContentCapture.fitToLimit(eventWith(data));
+
+    assertTrue(payload.length <= ContentCapture.EVENT_BYTES_GUARD, "the event must fit");
+    assertFalse(JSON.readTree(payload).path("data").path("result").has("outputs"));
+    assertEquals("task-1", JSON.readTree(payload).path("data").path("task_id").asText());
+  }
+
+  @Test
+  void aLongTopLevelSummaryHintIsTrimmedToKeepTheEventDeliverable() throws Exception {
+    var data = new LinkedHashMap<String, Object>();
+    data.put("task_id", "task-1");
+    data.put("summary", "z".repeat(65_000));
+
+    byte[] payload = ContentCapture.fitToLimit(eventWith(data));
+
+    assertTrue(payload.length <= ContentCapture.EVENT_BYTES_GUARD, "the event must fit");
+    assertEquals(200, JSON.readTree(payload).path("data").path("summary").asText().length());
+  }
+
+  @Test
+  void anEventNothingCanShrinkIsSentAsItIsWithItsIdentityIntact() throws Exception {
+    var data = new LinkedHashMap<String, Object>();
+    data.put("task_id", "task-1");
+    data.put("step_ref", "s0");
+    data.put("result", new HashMap<String, Object>());
+    data.put("summary", "hint");
+    data.put("input_summary", "w".repeat(100_000));
+
+    byte[] payload = ContentCapture.fitToLimit(eventWith(data));
+
+    // Nothing the guard is allowed to remove is left, so the event goes out as it is.
+    assertTrue(
+        payload.length > ContentCapture.EVENT_BYTES_GUARD,
+        "content the guard may not touch is not dropped");
+    JsonNode sent = JSON.readTree(payload);
+    assertEquals("task-1", sent.path("data").path("task_id").asText());
+    assertEquals("s0", sent.path("data").path("step_ref").asText());
+    assertEquals("execution-1", sent.path("subject").asText());
+    assertEquals("dev.openan.workflow.task.finished.v1", sent.path("type").asText());
   }
 }

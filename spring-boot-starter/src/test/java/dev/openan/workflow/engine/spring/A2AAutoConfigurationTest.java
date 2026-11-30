@@ -21,6 +21,7 @@ package dev.openan.workflow.engine.spring;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -40,6 +42,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.lang.reflect.Modifier;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -68,6 +71,8 @@ import org.a2aproject.sdk.transport.rest.handler.RestHandler;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -874,5 +879,578 @@ class A2AAutoConfigurationTest {
     } finally {
       controller.shutdown();
     }
+  }
+
+  @Test
+  void taskQueriesDelegateToTheRestHandler() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    when(restHandler.getTask(any(), eq(""), eq("t-1"), any()))
+        .thenReturn(new RestHandler.HTTPRestResponse(200, "application/json", "{\"task\":{}}"));
+    var controller =
+        new A2AController(restHandler, mock(RequestHandler.class), mock(AgentCard.class));
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    mockMvc
+        .perform(get("/a2a/json/tasks/t-1"))
+        .andExpect(status().isOk())
+        .andExpect(content().string(containsString("\"task\"")));
+    verify(restHandler).getTask(any(), eq(""), eq("t-1"), any());
+  }
+
+  /**
+   * The list filters must arrive at the REST handler unchanged. Called directly, because standalone
+   * MockMvc cannot resolve this endpoint's unnamed {@code @RequestParam}s (the compiler does not
+   * keep parameter names), which is a known limitation recorded on the endpoint itself.
+   */
+  @Test
+  void listTaskFiltersAreForwardedToTheRestHandler() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    when(restHandler.listTasks(
+            any(),
+            eq(""),
+            eq("ctx-1"),
+            eq("TASK_STATE_WORKING"),
+            eq(5),
+            eq("tok"),
+            eq(20),
+            eq("2026-01-01T00:00:00Z"),
+            eq(true)))
+        .thenReturn(new RestHandler.HTTPRestResponse(200, "application/json", "{\"tasks\":[]}"));
+    var controller =
+        new A2AController(restHandler, mock(RequestHandler.class), mock(AgentCard.class));
+    var request = mock(jakarta.servlet.http.HttpServletRequest.class);
+    when(request.getHeaderNames()).thenReturn(java.util.Collections.enumeration(List.<String>of()));
+    when(request.getHeader("A2A-Extensions")).thenReturn(null);
+    when(request.getHeader("A2A-Version")).thenReturn("1.0");
+
+    var response =
+        controller.listTasks(
+            request, "ctx-1", "TASK_STATE_WORKING", 5, "tok", 20, "2026-01-01T00:00:00Z", true);
+
+    assertEquals(200, response.getStatusCode().value());
+    verify(restHandler)
+        .listTasks(
+            any(),
+            eq(""),
+            eq("ctx-1"),
+            eq("TASK_STATE_WORKING"),
+            eq(5),
+            eq("tok"),
+            eq(20),
+            eq("2026-01-01T00:00:00Z"),
+            eq(true));
+  }
+
+  @Test
+  void every_list_task_query_parameter_has_an_explicit_name() throws Exception {
+    // Spring Framework 6.1 dropped debug-info-based parameter name discovery,
+    // so a bare @RequestParam only binds when the build passes -parameters to
+    // javac. Explicit names keep the route binding independent of build config.
+    var method =
+        A2AController.class.getMethod(
+            "listTasks",
+            jakarta.servlet.http.HttpServletRequest.class,
+            String.class,
+            String.class,
+            Integer.class,
+            String.class,
+            Integer.class,
+            String.class,
+            Boolean.class);
+    for (var parameter : method.getParameters()) {
+      var annotation =
+          parameter.getAnnotation(org.springframework.web.bind.annotation.RequestParam.class);
+      if (annotation != null) {
+        assertFalse(
+            annotation.name().isBlank(),
+            "@RequestParam on " + parameter.getName() + " needs an explicit name");
+      }
+    }
+  }
+
+  @Test
+  void taskCancellationForwardsTheRequestBodyOrAnEmptyObject() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    when(restHandler.cancelTask(any(), eq(""), any(), any()))
+        .thenReturn(new RestHandler.HTTPRestResponse(200, "application/json", "{}"));
+    var controller =
+        new A2AController(restHandler, mock(RequestHandler.class), mock(AgentCard.class));
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    mockMvc
+        .perform(post("/a2a/json/tasks/t-1:cancel").content("{\"reason\":\"done\"}"))
+        .andExpect(status().isOk());
+    verify(restHandler).cancelTask(any(), eq(""), eq("{\"reason\":\"done\"}"), eq("t-1"));
+
+    // A cancel request without a body still reaches the handler with the empty object.
+    mockMvc.perform(post("/a2a/json/tasks/t-2:cancel")).andExpect(status().isOk());
+    verify(restHandler).cancelTask(any(), eq(""), eq("{}"), eq("t-2"));
+  }
+
+  @Test
+  void streamEventsAreForwardedToTheSseClientWithSequenceNumbers() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    var agentInterface = mock(org.a2aproject.sdk.spec.AgentInterface.class);
+    when(agentInterface.protocolVersion()).thenReturn("1.0");
+    when(agentCard.supportedInterfaces()).thenReturn(List.of(agentInterface));
+    AtomicReference<Flow.Subscriber<? super StreamingEventKind>> subscriber =
+        new AtomicReference<>();
+    var event =
+        Message.builder()
+            .messageId("m2")
+            .role(Message.Role.ROLE_AGENT)
+            .parts(List.of(new TextPart("stream chunk")))
+            .build();
+    when(requestHandler.onMessageSendStream(any(), any()))
+        .thenReturn(
+            receiver -> {
+              subscriber.set(receiver);
+              receiver.onSubscribe(
+                  new Flow.Subscription() {
+                    @Override
+                    public void request(long n) {}
+
+                    @Override
+                    public void cancel() {}
+                  });
+            });
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    MvcResult stream =
+        mockMvc
+            .perform(
+                post("/a2a/json/message:stream")
+                    .header("A2A-Version", "1.0")
+                    .contentType("application/json")
+                    .accept("text/event-stream")
+                    .content(
+                        "{\"message\":{\"messageId\":\"m1\",\"role\":\"ROLE_USER\","
+                            + "\"parts\":[{\"text\":\"test\"}]}}"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    subscriber.get().onNext(event);
+    subscriber.get().onComplete();
+    mockMvc
+        .perform(asyncDispatch(stream))
+        .andExpect(status().isOk())
+        .andExpect(content().string(containsString("stream chunk")))
+        .andExpect(content().string(containsString("id:1")));
+    assertEquals(0, controller.activeStreamCount());
+  }
+
+  @Test
+  void aFailedStreamReleasesTheSubscriptionAndTheEventConsumer() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    var agentInterface = mock(org.a2aproject.sdk.spec.AgentInterface.class);
+    when(agentInterface.protocolVersion()).thenReturn("1.0");
+    when(agentCard.supportedInterfaces()).thenReturn(List.of(agentInterface));
+    AtomicInteger subscriptionCancellations = new AtomicInteger();
+    AtomicInteger eventConsumerCancellations = new AtomicInteger();
+    AtomicReference<Flow.Subscriber<? super StreamingEventKind>> subscriber =
+        new AtomicReference<>();
+    when(requestHandler.onMessageSendStream(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              ServerCallContext context = invocation.getArgument(1);
+              context.setEventConsumerCancelCallback(eventConsumerCancellations::incrementAndGet);
+              return (Flow.Publisher<StreamingEventKind>)
+                  receiver -> {
+                    subscriber.set(receiver);
+                    receiver.onSubscribe(
+                        new Flow.Subscription() {
+                          @Override
+                          public void request(long n) {}
+
+                          @Override
+                          public void cancel() {
+                            subscriptionCancellations.incrementAndGet();
+                          }
+                        });
+                  };
+            });
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    MvcResult stream =
+        mockMvc
+            .perform(
+                post("/a2a/json/message:stream")
+                    .header("A2A-Version", "1.0")
+                    .contentType("application/json")
+                    .accept("text/event-stream")
+                    .content(
+                        "{\"message\":{\"messageId\":\"m1\",\"role\":\"ROLE_USER\","
+                            + "\"parts\":[{\"text\":\"test\"}]}}"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    // The stream fails after it has started: the error releases the publisher subscription and
+    // the SDK event consumer. (The emitter's own MVC bookkeeping is deferred to the dispatch and
+    // is asserted by the completed-stream tests.)
+    subscriber.get().onError(new IllegalStateException("stream blew up"));
+    // A late event still tries to write into the closed stream: the write failure is contained
+    // the same way, without throwing at the client or losing the release.
+    subscriber
+        .get()
+        .onNext(
+            Message.builder()
+                .messageId("m-late")
+                .role(Message.Role.ROLE_AGENT)
+                .parts(List.of(new TextPart("late chunk")))
+                .build());
+
+    assertEquals(1, subscriptionCancellations.get());
+    assertEquals(1, eventConsumerCancellations.get());
+  }
+
+  @Test
+  void aDuplicateSubscriptionIsCancelledInsteadOfReplaced() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    AtomicInteger duplicateCancellations = new AtomicInteger();
+    when(requestHandler.onSubscribeToTask(any(), any()))
+        .thenReturn(
+            subscriber -> {
+              subscriber.onSubscribe(noopSubscription());
+              subscriber.onSubscribe(
+                  new Flow.Subscription() {
+                    @Override
+                    public void request(long n) {}
+
+                    @Override
+                    public void cancel() {
+                      duplicateCancellations.incrementAndGet();
+                    }
+                  });
+              subscriber.onComplete();
+            });
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    MvcResult stream =
+        mockMvc
+            .perform(post("/a2a/json/tasks/t-1:subscribe"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    mockMvc.perform(asyncDispatch(stream)).andExpect(status().isOk());
+
+    assertEquals(1, duplicateCancellations.get(), "only the duplicate subscription is cancelled");
+  }
+
+  @Test
+  void aThrowingSubscriptionCancelAndEventConsumerCallbackDoNotBreakTheRelease() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    when(requestHandler.onSubscribeToTask(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              ServerCallContext context = invocation.getArgument(1);
+              context.setEventConsumerCancelCallback(
+                  () -> {
+                    throw new IllegalStateException("callback refused");
+                  });
+              return (Flow.Publisher<StreamingEventKind>)
+                  receiver -> {
+                    receiver.onSubscribe(
+                        new Flow.Subscription() {
+                          @Override
+                          public void request(long n) {}
+
+                          @Override
+                          public void cancel() {
+                            throw new IllegalStateException("cancel refused");
+                          }
+                        });
+                    receiver.onComplete();
+                  };
+            });
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    MvcResult stream =
+        mockMvc
+            .perform(post("/a2a/json/tasks/t-1:subscribe"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    // The release path contains both failures: the emitter still completes normally.
+    mockMvc.perform(asyncDispatch(stream)).andExpect(status().isOk());
+  }
+
+  @Test
+  void anUnparseableStreamingBodyIsAnsweredWithAStandardInvalidRequest() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    when(restHandler.createErrorResponse(any()))
+        .thenReturn(
+            new RestHandler.HTTPRestResponse(
+                400,
+                "application/a2a+json",
+                "{\"error\":{\"code\":-32600,\"status\":\"INVALID_REQUEST\","
+                    + "\"message\":\"Invalid A2A request body\"}}"));
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    var agentInterface = mock(org.a2aproject.sdk.spec.AgentInterface.class);
+    when(agentInterface.protocolVersion()).thenReturn("1.0");
+    when(agentCard.supportedInterfaces()).thenReturn(List.of(agentInterface));
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    mockMvc
+        .perform(
+            post("/a2a/json/message:stream")
+                .header("A2A-Version", "1.0")
+                .contentType("application/json")
+                .accept("text/event-stream")
+                // messageId must be a string; this body cannot merge into the protobuf request.
+                .content("{\"message\":{\"messageId\":[1,2,3],\"role\":\"ROLE_USER\"}}"))
+        .andExpect(status().isBadRequest())
+        .andExpect(content().contentTypeCompatibleWith("application/a2a+json"))
+        .andExpect(content().string(containsString("INVALID_REQUEST")));
+  }
+
+  @Test
+  void awaitStreamsDrainedRejectsAnInvalidTimeout() {
+    var controller =
+        new A2AController(
+            mock(RestHandler.class), mock(RequestHandler.class), mock(AgentCard.class));
+    assertThrows(IllegalArgumentException.class, () -> controller.awaitStreamsDrained(null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> controller.awaitStreamsDrained(Duration.ofMillis(-1)));
+  }
+
+  @Test
+  void anInterruptedWaitReportsTheStreamAsNotDrained() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    AtomicReference<Flow.Subscriber<? super StreamingEventKind>> subscriber =
+        new AtomicReference<>();
+    when(requestHandler.onSubscribeToTask(any(), any()))
+        .thenReturn(
+            receiver -> {
+              subscriber.set(receiver);
+              receiver.onSubscribe(noopSubscription());
+            });
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    mockMvc.perform(post("/a2a/json/tasks/t-1:subscribe")).andExpect(request().asyncStarted());
+    var waitResult = new java.util.concurrent.atomic.AtomicBoolean(true);
+    // awaitStreamsDrained contains its own interruption: the waiter simply comes back not-drained.
+    Thread waiter =
+        new Thread(() -> waitResult.set(controller.awaitStreamsDrained(Duration.ofSeconds(30))));
+    waiter.start();
+    // Give the waiter time to reach its timed wait, then interrupt it.
+    Thread.sleep(200);
+    waiter.interrupt();
+    waiter.join(2000);
+
+    assertFalse(waitResult.get(), "an interrupted wait is never reported as drained");
+  }
+
+  @Test
+  void awaitStreamsDrainedTimesOutOnAnOpenStreamAndSucceedsAfterCompletion() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    AtomicReference<Flow.Subscriber<? super StreamingEventKind>> subscriber =
+        new AtomicReference<>();
+    when(requestHandler.onSubscribeToTask(any(), any()))
+        .thenReturn(
+            receiver -> {
+              subscriber.set(receiver);
+              receiver.onSubscribe(noopSubscription());
+            });
+    var controller = new A2AController(restHandler, requestHandler, agentCard);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(controller)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    MvcResult stream =
+        mockMvc
+            .perform(post("/a2a/json/tasks/t-1:subscribe"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    assertEquals(1, controller.activeStreamCount());
+    assertFalse(
+        controller.awaitStreamsDrained(Duration.ofMillis(150)),
+        "an open stream is not drained yet");
+
+    subscriber.get().onComplete();
+    mockMvc.perform(asyncDispatch(stream)).andExpect(status().isOk());
+    assertTrue(controller.awaitStreamsDrained(Duration.ofSeconds(1)));
+    assertEquals(0, controller.activeStreamCount());
+  }
+
+  @Test
+  void slashStreamCancelAndSubscribeAliasesDelegateToTheCanonicalController() throws Exception {
+    RestHandler restHandler = mock(RestHandler.class);
+    when(restHandler.cancelTask(any(), eq(""), any(), any()))
+        .thenReturn(new RestHandler.HTTPRestResponse(200, "application/json", "{}"));
+    RequestHandler requestHandler = mock(RequestHandler.class);
+    AgentCard agentCard = mock(AgentCard.class);
+    when(agentCard.capabilities()).thenReturn(AgentCapabilities.builder().streaming(true).build());
+    var agentInterface = mock(org.a2aproject.sdk.spec.AgentInterface.class);
+    when(agentInterface.protocolVersion()).thenReturn("1.0");
+    when(agentCard.supportedInterfaces()).thenReturn(List.of(agentInterface));
+    AtomicReference<Flow.Subscriber<? super StreamingEventKind>> subscribeSubscriber =
+        new AtomicReference<>();
+    AtomicReference<Flow.Subscriber<? super StreamingEventKind>> streamSubscriber =
+        new AtomicReference<>();
+    when(requestHandler.onSubscribeToTask(any(), any()))
+        .thenReturn(
+            receiver -> {
+              subscribeSubscriber.set(receiver);
+              receiver.onSubscribe(noopSubscription());
+            });
+    when(requestHandler.onMessageSendStream(any(), any()))
+        .thenReturn(
+            receiver -> {
+              streamSubscriber.set(receiver);
+              receiver.onSubscribe(noopSubscription());
+            });
+    A2AController canonical = new A2AController(restHandler, requestHandler, agentCard);
+    var aliases = new A2ASlashActionAliasController(canonical);
+    MockMvc mockMvc =
+        MockMvcBuilders.standaloneSetup(aliases)
+            .addPlaceholderValue("a2at.server.path-prefix", "/a2a/json")
+            .build();
+
+    mockMvc.perform(post("/a2a/json/tasks/t-1/cancel")).andExpect(status().isOk());
+    verify(restHandler).cancelTask(any(), eq(""), eq("{}"), eq("t-1"));
+
+    MvcResult subscribe =
+        mockMvc
+            .perform(post("/a2a/json/tasks/t-1/subscribe"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    subscribeSubscriber.get().onComplete();
+    mockMvc.perform(asyncDispatch(subscribe)).andExpect(status().isOk());
+
+    MvcResult stream =
+        mockMvc
+            .perform(
+                post("/a2a/json/message/stream")
+                    .header("A2A-Version", "1.0")
+                    .contentType("application/json")
+                    .accept("text/event-stream")
+                    .content(
+                        "{\"message\":{\"messageId\":\"m1\",\"role\":\"ROLE_USER\","
+                            + "\"parts\":[{\"text\":\"test\"}]}}"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+    streamSubscriber.get().onComplete();
+    mockMvc.perform(asyncDispatch(stream)).andExpect(status().isOk());
+  }
+
+  @Test
+  void agentCardPathAndPathPrefixHaveDefaultsAndAreSettable() {
+    A2AProperties properties = new A2AProperties();
+    assertEquals("classpath:agentcard.json", properties.getAgentCard());
+    assertEquals("/a2a/json", properties.getPathPrefix());
+    properties.setAgentCard("file:/etc/a2a/card.json");
+    properties.setPathPrefix("/custom/prefix");
+    assertEquals("file:/etc/a2a/card.json", properties.getAgentCard());
+    assertEquals("/custom/prefix", properties.getPathPrefix());
+  }
+
+  @Test
+  void theAgentCardBeanLoadsTheCardFromTheConfiguredResource() throws Exception {
+    A2AProperties properties = new A2AProperties();
+    properties.setAgentCard("classpath:test-agent-card.json");
+    ResourceLoader loader = mock(ResourceLoader.class);
+    String cardJson =
+        "{\"name\":\"demo\",\"description\":\"demo agent\",\"version\":\"1.0.0\","
+            + "\"capabilities\":{\"streaming\":false},"
+            + "\"defaultInputModes\":[\"text\"],\"defaultOutputModes\":[\"text\"],"
+            + "\"skills\":[],"
+            + "\"supportedInterfaces\":[{\"protocolVersion\":\"0.3.0\","
+            + "\"protocolBinding\":\"HTTP\",\"url\":\"http://localhost\"}]}";
+    when(loader.getResource("classpath:test-agent-card.json"))
+        .thenReturn(
+            new ByteArrayResource(cardJson.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+    AgentCard card = new A2AAutoConfiguration().agentCard(properties, loader);
+
+    assertEquals("demo", card.name());
+    assertEquals("1.0.0", card.version());
+  }
+
+  @Test
+  void theConfigProviderAnswersTheTimeoutKeysAndReturnsNullOtherwise() {
+    A2AConfigProvider provider = new A2AAutoConfiguration().a2aConfigProvider(new A2AProperties());
+
+    assertNull(provider.getValue("a2a.anything.else"));
+    assertEquals(
+        java.util.Optional.of("900"),
+        provider.getOptionalValue("a2a.blocking.agent.timeout.seconds"));
+    assertTrue(provider.getOptionalValue("a2a.anything.else").isEmpty());
+  }
+
+  @Test
+  void executorThreadsAreDaemonWorkersWithTheA2aName() throws Exception {
+    ExecutorService pool = new A2AAutoConfiguration().agentExecutorPool(new A2AProperties());
+    try {
+      var threadName = new AtomicReference<String>();
+      var executed = new java.util.concurrent.CountDownLatch(1);
+      pool.execute(
+          () -> {
+            threadName.set(Thread.currentThread().getName());
+            executed.countDown();
+          });
+      assertTrue(executed.await(2, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals("a2a-agent-executor", threadName.get());
+      assertTrue(((ThreadPoolExecutor) pool).getMaximumPoolSize() >= 8);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static Flow.Subscription noopSubscription() {
+    return new Flow.Subscription() {
+      @Override
+      public void request(long n) {}
+
+      @Override
+      public void cancel() {}
+    };
   }
 }

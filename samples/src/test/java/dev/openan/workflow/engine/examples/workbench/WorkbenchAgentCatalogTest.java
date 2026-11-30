@@ -54,4 +54,19 @@ class WorkbenchAgentCatalogTest {
         IllegalStateException.class,
         () -> new WorkbenchAgentCatalog(List.of(missing.toString())).load());
   }
+
+  @Test
+  void emptyConfiguredLocationListIsRejected() {
+    String previous = System.getProperty("A2A_AGENT_CARD_LOCATIONS");
+    System.setProperty("A2A_AGENT_CARD_LOCATIONS", " , ;; ");
+    try {
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class, WorkbenchAgentCatalog::new);
+      assertEquals("A2A_AGENT_CARD_LOCATIONS must contain a location", error.getMessage());
+    } finally {
+      if (previous == null) System.clearProperty("A2A_AGENT_CARD_LOCATIONS");
+      else System.setProperty("A2A_AGENT_CARD_LOCATIONS", previous);
+    }
+  }
 }
