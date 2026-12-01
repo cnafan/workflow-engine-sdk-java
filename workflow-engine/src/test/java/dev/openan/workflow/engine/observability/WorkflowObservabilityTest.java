@@ -34,8 +34,10 @@ import dev.openan.workflow.engine.model.Task;
 import dev.openan.workflow.engine.model.Workflow;
 import dev.openan.workflow.engine.model.WorkflowStep;
 import io.opentelemetry.context.Scope;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import net.openan.observability.LogSeverity;
@@ -68,7 +70,11 @@ class WorkflowObservabilityTest {
 
     ArgumentCaptor<Map<String, Object>> attributes = mapCaptor();
     verify(observe).trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), attributes.capture());
-    assertEquals(
+    // The span carries the psop identity. Assert the required entries rather than
+    // whole-map equality: the SDK keeps adding attributes (workflow.name and
+    // workflow.session_id arrived after this test was written), and an additive
+    // change must not turn an identity contract into a failure.
+    assertContainsAll(
         Map.of(
             "workflow.id", "psop-1",
             "workflow.type", "spn-diagnosis",
@@ -126,7 +132,7 @@ class WorkflowObservabilityTest {
             eq(SignalKind.INTERNAL),
             attributes.capture(),
             eq(workflowSpan));
-    assertEquals(
+    assertContainsAll(
         Map.of(
             "workflow.step.name", "diagnose",
             "workflow.step.id", "diagnose",
@@ -206,7 +212,7 @@ class WorkflowObservabilityTest {
     ArgumentCaptor<Map<String, Object>> metricAttributes = mapCaptor();
     verify(observe).metric(eq("step.duration"), anyLong(), metricAttributes.capture());
     verify(observe).metric(eq("step.count"), eq(1), metricAttributes.capture());
-    assertEquals(
+    assertContainsAll(
         Map.of("workflow.step.status", "success", "gen_ai.agent.name", "City1 Agent"),
         metricAttributes.getValue());
     verify(stepSpan).close();
@@ -388,5 +394,32 @@ class WorkflowObservabilityTest {
   @SuppressWarnings("unchecked")
   private static ArgumentCaptor<Map<String, Object>> mapCaptor() {
     return ArgumentCaptor.forClass((Class<Map<String, Object>>) (Class<?>) Map.class);
+  }
+
+  /**
+   * Asserts that every expected attribute is present with the expected value.
+   *
+   * <p>Attributes are additive by contract: the SDK keeps enriching spans (workflow.name and
+   * workflow.session_id were added on top of the identity fields), so tests pin the entries they
+   * depend on instead of the exact map.
+   */
+  private static void assertContainsAll(Map<String, Object> expected, Map<String, Object> actual) {
+    Map<String, Object> mismatched = new LinkedHashMap<>();
+    expected.forEach(
+        (key, value) -> {
+          if (!Objects.equals(actual.get(key), value)) {
+            mismatched.put(key, actual.get(key));
+          }
+        });
+    assertTrue(
+        mismatched.isEmpty(),
+        () ->
+            "expected the attributes to contain "
+                + expected
+                + " but these entries differ: "
+                + mismatched
+                + " (actual span attributes: "
+                + actual
+                + ")");
   }
 }

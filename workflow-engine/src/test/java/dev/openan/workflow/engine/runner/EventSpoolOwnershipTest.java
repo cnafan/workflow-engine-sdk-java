@@ -45,7 +45,10 @@ class EventSpoolOwnershipTest {
     Files.createDirectories(lockFile.getParent());
 
     Path javaHome = Path.of(System.getProperty("java.home"));
-    Path java = javaHome.resolve("bin").resolve("java.exe");
+    // The launcher name is platform specific: java.exe only exists on Windows.
+    String launcher =
+        System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java";
+    Path java = javaHome.resolve("bin").resolve(launcher);
     Process holder =
         new ProcessBuilder(
                 java.toString(),
