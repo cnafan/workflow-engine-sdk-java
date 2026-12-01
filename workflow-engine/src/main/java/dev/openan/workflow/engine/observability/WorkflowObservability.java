@@ -34,14 +34,18 @@ import net.openan.observability.SignalKind;
 public final class WorkflowObservability {
   private final Observability observe;
   private final String workflowId;
+  private final String workflowName;
   private final String workflowType;
+  private final String workflowSessionId;
   private final long workflowStartedNanos;
   private final ObservationSpan workflowSpan;
 
   public WorkflowObservability(Observability observe, Workflow workflow, String executionId) {
     this.observe = observe;
     this.workflowId = valueOr(workflow.getId(), executionId);
-    this.workflowType = valueOr(workflow.getName(), "workflow");
+    this.workflowName = valueOr(workflow.getName(), "workflow");
+    this.workflowType = workflowName;
+    this.workflowSessionId = executionId;
     this.workflowStartedNanos = System.nanoTime();
     this.workflowSpan =
         observe.trace("a2at.workflow", SignalKind.INTERNAL, workflowAttributes("running"));
@@ -49,7 +53,7 @@ public final class WorkflowObservability {
         "gen_ai.agent.a2at.workflow",
         LogSeverity.INFO,
         "workflow started",
-        workflowAttributes("running"),
+        workflowLogAttributes("running"),
         workflowSpan);
   }
 
@@ -117,7 +121,7 @@ public final class WorkflowObservability {
         "gen_ai.agent.a2at.workflow",
         success ? LogSeverity.INFO : LogSeverity.ERROR,
         success ? "workflow completed" : "workflow failed",
-        attributes,
+        workflowLogAttributes(status),
         workflowSpan);
     Map<String, Object> metric = Map.of("workflow.type", workflowType, "workflow.status", status);
     observe.metric("workflow.duration", elapsedMillis(workflowStartedNanos), metric);
@@ -128,9 +132,26 @@ public final class WorkflowObservability {
   private Map<String, Object> workflowAttributes(String status) {
     Map<String, Object> attributes = new LinkedHashMap<>();
     attributes.put("workflow.id", workflowId);
+    attributes.put("workflow.name", workflowName);
     attributes.put("workflow.type", workflowType);
+    attributes.put("workflow.session_id", workflowSessionId);
     attributes.put("workflow.status", status);
     return attributes;
+  }
+
+  private Map<String, Object> workflowLogAttributes(String status) {
+    Map<String, Object> attributes = workflowAttributes(status);
+    addBusinessValue(
+        attributes, "business.domain", System.getProperty("openan.workflow.business.domain"));
+    addBusinessValue(
+        attributes, "business.customer", System.getProperty("openan.workflow.business.customer"));
+    return attributes;
+  }
+
+  private static void addBusinessValue(Map<String, Object> attributes, String key, String value) {
+    if (value != null && !value.isBlank()) {
+      attributes.put(key, value);
+    }
   }
 
   private static Map<String, Object> stepAttributes(
