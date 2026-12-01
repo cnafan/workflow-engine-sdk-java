@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -94,8 +95,7 @@ class ExtensionPrePositionerTest {
   }
 
   @Test
-  void notificationFailureDoesNotBecomeAWorkflowStartupCondition() {
-    AtomicBoolean authorizationAttempted = new AtomicBoolean();
+  void notificationFailureDoesNotBecomeAWorkflowStartupCondition() {    AtomicBoolean authorizationAttempted = new AtomicBoolean();
     ExtensionSender authorizationSender =
         sender(
             (method, args) -> {
@@ -226,6 +226,130 @@ class ExtensionPrePositionerTest {
                 (handle, received) -> {});
 
     assertEquals(2, subscriptions.size());
+  }
+
+  @Test
+  void workbenchOnlyTargetListsCompleteWithoutAnyProtocolCall() {
+    AtomicBoolean attempted = new AtomicBoolean();
+    ExtensionSender sender =
+        sender(
+            (method, args) -> {
+              attempted.set(true);
+              throw new AssertionError("no extension may be sent to the workbench itself");
+            });
+
+    assertEquals(
+        List.of(),
+        new ExtensionPrePositioner()
+            .prePosition(sender, sender, List.of(workbenchCard()), (handle, received) -> {}));
+    assertFalse(attempted.get());
+  }
+
+  @Test
+  void fourArgPrePositionDelegatesWithoutANotificationCallback() throws Exception {
+    NotificationSubscription subscription = newSubscription("SPN Domain Agent City1");
+    ExtensionSender authorizationSender =
+        sender(
+            (method, args) -> {
+              if ("sendAuthorization".equals(method.getName())) {
+                return CompletableFuture.completedFuture(
+                    SendMessageResult.builder()
+                        .taskState("TASK_STATE_COMPLETED")
+                        .text("authorized")
+                        .build());
+              }
+              throw new UnsupportedOperationException(method.getName());
+            });
+    ExtensionSender notificationSender =
+        sender(
+            (method, args) -> {
+              if ("openNotification".equals(method.getName())) {
+                acknowledge(subscription, "TASK_STATE_WORKING");
+                return subscription;
+              }
+              throw new UnsupportedOperationException(method.getName());
+            });
+
+    List<NotificationSubscription> subscriptions =
+        new ExtensionPrePositioner()
+            .prePosition(authorizationSender, notificationSender, List.of(city1Card()));
+
+    assertEquals(List.of(subscription), subscriptions);
+  }
+
+  @Test
+  void authorizationStateFailuresAreCountedAndDoNotAbortOtherAgents() throws Exception {
+    // Authorization answers with a state the protocol never accepts for the ack: the run must be
+    // counted as a failure, not thrown at the lifecycle caller.
+    ExtensionSender authorizationSender =
+        sender(
+            (method, args) -> {
+              if ("sendAuthorization".equals(method.getName())) {
+                return CompletableFuture.completedFuture(
+                    SendMessageResult.builder()
+                        .taskState("TASK_STATE_INPUT_REQUIRED")
+                        .text("unexpected negotiation")
+                        .build());
+              }
+              throw new UnsupportedOperationException(method.getName());
+            });
+    NotificationSubscription subscription = newSubscription("SPN Domain Agent City1");
+    ExtensionSender notificationSender =
+        sender(
+            (method, args) -> {
+              if ("openNotification".equals(method.getName())) {
+                acknowledge(subscription, "TASK_STATE_WORKING");
+                return subscription;
+              }
+              throw new UnsupportedOperationException(method.getName());
+            });
+
+    List<NotificationSubscription> subscriptions =
+        new ExtensionPrePositioner()
+            .prePosition(
+                authorizationSender, notificationSender, List.of(city1Card()), (h, r) -> {});
+
+    assertEquals(List.of(subscription), subscriptions);
+  }
+
+  @Test
+  void validatorMismatchRetriesTheAuthorizationSendBeforeCountingAFailure() throws Exception {
+    AtomicInteger sends = new AtomicInteger();
+    ExtensionSender authorizationSender =
+        sender(
+            (method, args) -> {
+              if ("sendAuthorization".equals(method.getName())) {
+                sends.incrementAndGet();
+                // The documented validator-mismatch retry marker: same failure every attempt.
+                return CompletableFuture.completedFuture(
+                    SendMessageResult.builder()
+                        .taskState("TASK_STATE_FAILED")
+                        .text("Authorization-T validation failed")
+                        .build());
+              }
+              throw new UnsupportedOperationException(method.getName());
+            });
+    ExtensionSender notificationSender =
+        sender(
+            (method, args) -> {
+              throw new UnsupportedOperationException(method.getName());
+            });
+
+    List<NotificationSubscription> subscriptions =
+        new ExtensionPrePositioner()
+            .prePosition(
+                authorizationSender, notificationSender, List.of(city1Card()), (h, r) -> {});
+
+    assertTrue(subscriptions.isEmpty());
+    assertTrue(sends.get() >= 2, "the mismatch marker must trigger the retry path");
+  }
+
+  private static org.a2aproject.sdk.spec.AgentCard workbenchCard() {
+    return new WorkbenchAgentCatalog()
+        .load().stream()
+            .filter(card -> card.name().contains("Workbench"))
+            .findFirst()
+            .orElseThrow();
   }
 
   @FunctionalInterface

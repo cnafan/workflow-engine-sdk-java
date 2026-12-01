@@ -253,7 +253,11 @@ public final class LlmHelper {
   private static String buildRequestBody(Config config, String system, String user) {
     try {
       List<Map<String, String>> messages = new ArrayList<>();
-      messages.add(Map.of("role", "system", "content", system));
+      if (system != null) {
+        // the javadoc allows a null system prompt: omit the message instead of
+        // tripping Map.of's null-value NPE (which silently degraded every call)
+        messages.add(Map.of("role", "system", "content", system));
+      }
       messages.add(Map.of("role", "user", "content", user));
       Map<String, Object> body = new java.util.LinkedHashMap<>();
       body.put("model", config.model);

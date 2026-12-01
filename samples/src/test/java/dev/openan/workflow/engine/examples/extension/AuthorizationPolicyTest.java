@@ -169,4 +169,39 @@ class AuthorizationPolicyTest {
                     AuthorizationPolicy.POLICY_LIST_FIELD,
                     "1. 策略标识是7d8c7b00-3c8c-4f8e-9b1e-9b17b6a3e5c3，有效期是永久生效")));
   }
+
+  @Test
+  void activePolicyConstructorOnlyAcceptsAddOperationsWithAtLeastOneRule() {
+    AuthorizationPolicy.Rule rule =
+        AuthorizationPolicy.fromValidated(SpnCasePrompts.addAuthorizationData()).rules().get(0);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new AuthorizationPolicy(AuthorizationPolicy.QUERY, java.util.List.of(rule)),
+        "an active whitelist can only be created by an add operation");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new AuthorizationPolicy(AuthorizationPolicy.ADD, java.util.List.of()),
+        "an active whitelist without rules is unusable");
+  }
+
+  @Test
+  void unrecognizedSdkOperationValueIsRejected() {
+    Map<String, Object> data =
+        Map.of(AuthorizationPolicy.OPERATION_TYPE_FIELD, "导出授权策略");
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class, () -> AuthorizationPolicy.operationFromValidated(data));
+    assertTrue(error.getMessage().contains("Unsupported Authorization-T operation"));
+  }
+
+  @Test
+  void validityWithoutARangeSeparatorIsRejected() {
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                policy(
+                    "1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，有效期是2026-06-01"));
+    assertTrue(error.getMessage().contains("start~end"));
+  }
 }

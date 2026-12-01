@@ -24,6 +24,31 @@ import org.junit.jupiter.api.Test;
 /** TC-ENG-1094…1100：SSE 回调异常/配置 null 值/异常消息脱敏/解析守卫等确定性分支。 */
 class ClientEdgeBehaviorsTest {
 
+  // ---------- A2ATExtension ----------
+
+  // TC-ENG | eachExtensionDisplaysItsConstantNameWithDashesInsteadOfUnderscores
+  //
+  // 输入: A2ATExtension 的每个枚举常量
+  // 预期输出: displayName() = name().replace('_', '-')，URI 保持 SDK 常量原样
+  // 断言点: 逐常量的 displayName 与 uri
+  // 防回归: 展示名映射被改动即失败
+  @Test
+  void eachExtensionDisplaysItsConstantNameWithDashesInsteadOfUnderscores() {
+    for (dev.openan.workflow.engine.client.A2ATExtension extension :
+        dev.openan.workflow.engine.client.A2ATExtension.values()) {
+      assertEquals(
+          extension.name().replace('_', '-'),
+          extension.displayName(),
+          "unexpected display name for " + extension.name());
+      assertTrue(
+          extension.uri() != null && !extension.uri().isBlank(),
+          "every extension carries a non-blank URI: " + extension.name());
+    }
+    assertEquals(
+        "AUTHORIZATION-T",
+        dev.openan.workflow.engine.client.A2ATExtension.AUTHORIZATION_T.displayName());
+  }
+
   // ---------- A2AErrorDetectingHttpClient ----------
 
   private static org.a2aproject.sdk.client.http.A2AHttpResponse okResponse() {

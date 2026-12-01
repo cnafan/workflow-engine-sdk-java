@@ -295,13 +295,13 @@ public class A2AController {
   @GetMapping("${a2at.server.path-prefix}/tasks")
   public ResponseEntity<String> listTasks(
       HttpServletRequest req,
-      @RequestParam(required = false) String contextId,
-      @RequestParam(required = false) String status,
-      @RequestParam(required = false) Integer pageSize,
-      @RequestParam(required = false) String pageToken,
-      @RequestParam(required = false) Integer historyLength,
-      @RequestParam(required = false) String statusTimestampAfter,
-      @RequestParam(required = false) Boolean includeArtifacts) {
+      @RequestParam(name = "contextId", required = false) String contextId,
+      @RequestParam(name = "status", required = false) String status,
+      @RequestParam(name = "pageSize", required = false) Integer pageSize,
+      @RequestParam(name = "pageToken", required = false) String pageToken,
+      @RequestParam(name = "historyLength", required = false) Integer historyLength,
+      @RequestParam(name = "statusTimestampAfter", required = false) String statusTimestampAfter,
+      @RequestParam(name = "includeArtifacts", required = false) Boolean includeArtifacts) {
     var ctx = buildContext(req);
     var resp =
         restHandler.listTasks(

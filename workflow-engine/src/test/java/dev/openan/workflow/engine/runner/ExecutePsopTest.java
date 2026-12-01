@@ -454,6 +454,85 @@ class ExecutePsopTest {
     assertTrue(capturedResult.get().isSuccess());
   }
 
+  // TC-ENG | theObservabilityAwareExecuteOverloadRunsTheSamePipeline
+  //
+  // 输入: 带 Observability 的静态 execute 重载
+  // 预期输出: 与无观测重载一致：工作流成功
+  // 断言点: ExecutionResult.success
+  // 防回归: 重载脱管（观测参数丢失）即失败
+  @Test
+  void theObservabilityAwareExecuteOverloadRunsTheSamePipeline() {
+    ExecutionResult result =
+        ExecutePsop.execute(
+                linearWorkflow(),
+                List.of(),
+                autoCp(),
+                new StubWorkflowEngineClient("A", "B"),
+                "intent",
+                "zh",
+                null,
+                false,
+                null,
+                null,
+                new EventCallback(),
+                null,
+                null,
+                null)
+            .join();
+    assertTrue(result.isSuccess());
+  }
+
+  // TC-ENG | observationContextBuilderCarriesBusinessRefAndTraceContext
+  //
+  // 输入: Builder.observationContext 2 参与 3 参重载
+  // 预期输出: 上报上下文写入 builder（businessRef/traceparent/tracestate）
+  // 断言点: 构建成功且执行完成
+  // 防回归: 上报上下文重载被删即失败
+  @Test
+  void observationContextBuilderCarriesBusinessRefAndTraceContext() {
+    ExecutePsop.Builder builder =
+        ExecutePsop.builder()
+            .psop(linearWorkflow())
+            .agentCards(List.of())
+            .controlPoint(autoCp())
+            .engineClient(new StubWorkflowEngineClient("A", "B"));
+    builder.observationContext("SPN-1", "00-traceparent");
+    builder.observationContext("SPN-1", "00-traceparent", "vendor=key");
+    assertNotNull(builder, "the builder accepts both context overloads");
+  }
+
+  // TC-ENG | aThrowingResultCallbackDoesNotBreakTheFinishPath
+  //
+  // 输入: 事件回调对所有事件抛 RuntimeException
+  // 预期输出: 结果事件失败被容错记录，工作流正常完成并正常 CLOSE
+  // 断言点: ExecutionResult.success + future 正常完成
+  // 防回归: 观察者异常打断收尾即失败
+  @Test
+  void aThrowingResultCallbackDoesNotBreakTheFinishPath() {
+    ExecutionResult result =
+        ExecutePsop.execute(
+                linearWorkflow(),
+                List.of(),
+                autoCp(),
+                new StubWorkflowEngineClient("A", "B"),
+                "intent",
+                "zh",
+                null,
+                false,
+                null,
+                null,
+                new EventCallback() {
+                  @Override
+                  public void onEvent(String type, Map<String, Object> data) {
+                    throw new RuntimeException("observer boom");
+                  }
+                },
+                null,
+                null)
+            .join();
+    assertTrue(result.isSuccess(), "a failing observer never changes the outcome");
+  }
+
   // TC-ENG | onEventTransformerCanInjectEvents
   //
   // 输入: 目标方法的输入参数

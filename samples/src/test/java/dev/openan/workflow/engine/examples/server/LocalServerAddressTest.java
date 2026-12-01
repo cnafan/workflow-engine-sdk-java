@@ -53,4 +53,23 @@ class LocalServerAddressTest {
       assertFalse(error.getMessage().contains("secret"));
     }
   }
+
+  @Test
+  void blankOrMissingHostIsRejectedBeforeAnyResolution() {
+    var nullError = assertThrows(IllegalArgumentException.class,
+        () -> LocalServerAddress.requireLocalHost(null, "Embedded OMC"));
+    assertTrue(nullError.getMessage().contains("must specify a local bind host"));
+    var blankError = assertThrows(IllegalArgumentException.class,
+        () -> LocalServerAddress.requireLocalHost("   ", "Embedded OMC"));
+    assertTrue(blankError.getMessage().contains("must specify a local bind host"));
+  }
+
+  @Test
+  void unresolvableHostNamesCannotBind() {
+    // RFC 6761 reserves the .invalid TLD: it never resolves, so the resolver error path is hit
+    // without contacting any real service.
+    var error = assertThrows(IllegalArgumentException.class,
+        () -> LocalServerAddress.requireLocalHost("host.invalid", "Embedded OMC"));
+    assertTrue(error.getMessage().contains("cannot resolve a local bind address"));
+  }
 }

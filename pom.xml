@@ -121,6 +121,27 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-compiler-plugin</artifactId>
                     <version>3.13.0</version>
+                    <configuration>
+                        <!-- Spring Framework 6.1 no longer falls back to debug-info
+                             parameter names: keep reflection names available for
+                             @RequestParam/@PathVariable binding. -->
+                        <parameters>true</parameters>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.jacoco</groupId>
+                    <artifactId>jacoco-maven-plugin</artifactId>
+                    <version>0.8.12</version>
+                    <configuration>
+                        <excludes>
+                            <!-- live-only E2E driver: fixed port, real credentials,
+                                 full protocol interaction against the WSL demo
+                                 services; its business flows are covered offline by
+                                 SpnCrossCityE2ETest, so counting it only drags the
+                                 gate with lines no unit test may reach. -->
+                            <exclude>**/examples/demo/A2ATProtocolCases*</exclude>
+                        </excludes>
+                    </configuration>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>

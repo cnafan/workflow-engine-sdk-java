@@ -27,6 +27,8 @@ import dev.openan.workflow.engine.examples.testsupport.OfflineA2ATLlmClient;
 import dev.openan.workflow.engine.examples.util.A2ATInitialization;
 import dev.openan.workflow.engine.model.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import net.openan.a2at.sdk.client.A2ATClient;
 import net.openan.a2at.sdk.core.model.*;
 import net.openan.a2at.sdk.negotiation.content.*;
@@ -142,14 +144,7 @@ class NegotiationStrategyTest {
   }
 
   private NegotiationRequest request(Map<String, Object> input, List<NegotiationItem> items) {
-    var sdk = A2ATInitialization.create(() -> new A2ATClient(java.nio.file.Path.of(env)));
-    var generated =
-        sdk.generateNegotiationProposePromptFromData(
-            new NegotiationProposeData(
-                new NegotiationContext(
-                    UUID.randomUUID().toString(), 1, 3, NegotiationPerformative.PROPOSE),
-                new InformationProposeContent(items, "AND")),
-            StandardTemplates.INFORMATION_NEGOTIATION_PROPOSE.uri());
+    var generated = proposePrompt(items);
     var received =
         new ReceivedMessage(A2atMessages.from(generated, List.of()), Map.of(), List.of());
     return new NegotiationRequest(
@@ -162,6 +157,150 @@ class NegotiationStrategyTest {
         received,
         List.of(),
         java.time.Duration.ofSeconds(10));
+  }
+
+  private MetadataContent proposePrompt(List<NegotiationItem> items) {
+    var sdk = A2ATInitialization.create(() -> new A2ATClient(java.nio.file.Path.of(env)));
+    return sdk.generateNegotiationProposePromptFromData(
+        new NegotiationProposeData(
+            new NegotiationContext(
+                UUID.randomUUID().toString(), 1, 3, NegotiationPerformative.PROPOSE),
+            new InformationProposeContent(items, "AND")),
+        StandardTemplates.INFORMATION_NEGOTIATION_PROPOSE.uri());
+  }
+
+  private NegotiationRequest requestWithMetadata(
+      Map<String, Object> messageMetadata,
+      Map<String, Object> taskMetadata,
+      List<org.a2aproject.sdk.spec.Artifact> artifacts,
+      dev.openan.workflow.engine.model.TaskRequest taskRequest) {
+    var content = new MessageContent(List.of(), messageMetadata, java.util.Set.of());
+    var received = new ReceivedMessage(content, taskMetadata, artifacts);
+    return new NegotiationRequest(
+        taskRequest, MessageContent.text("diagnose"), received, List.of(),
+        java.time.Duration.ofSeconds(10));
+  }
+
+  @Test
+  void negotiationContentIsFoundInTaskMetadataWhenTheMessageCarriesNone() {
+    var metadata = new LinkedHashMap<>(proposePrompt(List.of(new NegotiationItem("接入端口名称", "x")))
+        .buildMetadataContent());
+    var taskRequest =
+        TaskRequest.builder()
+            .taskId(UUID.randomUUID().toString())
+            .agentName("city")
+            .input(BusinessInput.data(SpnCasePrompts.privateLineComplaintData()))
+            .build();
+    var negotiation = requestWithMetadata(Map.of(), metadata, List.of(), taskRequest);
+
+    var reply =
+        assertInstanceOf(
+            NegotiationReply.Send.class,
+            new NegotiationStrategy(env).resolve(negotiation).join());
+
+    assertEquals(
+        NegotiationPerformative.ACCEPT,
+        A2atMessages.contextOf(new ReceivedMessage(reply.content(), Map.of(), List.of()))
+            .performative());
+  }
+
+  @Test
+  void negotiationContentIsFoundInArtifactMetadataAsLastResort() {
+    var metadata = new LinkedHashMap<>(proposePrompt(List.of(new NegotiationItem("接入端口名称", "x")))
+        .buildMetadataContent());
+    var artifact =
+        org.a2aproject.sdk.spec.Artifact.builder()
+            .artifactId("propose-1")
+            .name("proposal")
+            .parts(List.of(new org.a2aproject.sdk.spec.TextPart("proposal carrier")))
+            .metadata(metadata)
+            .build();
+    var taskRequest =
+        TaskRequest.builder()
+            .taskId(UUID.randomUUID().toString())
+            .agentName("city")
+            .input(BusinessInput.data(SpnCasePrompts.privateLineComplaintData()))
+            .build();
+    var negotiation = requestWithMetadata(Map.of(), Map.of(), List.of(artifact), taskRequest);
+
+    var reply =
+        assertInstanceOf(
+            NegotiationReply.Send.class,
+            new NegotiationStrategy(env).resolve(negotiation).join());
+
+    assertEquals(
+        NegotiationPerformative.ACCEPT,
+        A2atMessages.contextOf(new ReceivedMessage(reply.content(), Map.of(), List.of()))
+            .performative());
+  }
+
+  @Test
+  void missingNegotiationContentFailsFastInsteadOfGuessing() {
+    var metadata =
+        new LinkedHashMap<>(
+            proposePrompt(List.of(new NegotiationItem("接入端口名称", "x"))).buildMetadataContent());
+    metadata.remove(A2ATExtension.NEGOTIATION_T.uri());
+    var taskRequest =
+        TaskRequest.builder()
+            .taskId(UUID.randomUUID().toString())
+            .agentName("city")
+            .input(BusinessInput.data(SpnCasePrompts.privateLineComplaintData()))
+            .build();
+    var negotiation = requestWithMetadata(metadata, Map.of(), List.of(), taskRequest);
+
+    CompletionException error =
+        assertThrows(CompletionException.class, () -> new NegotiationStrategy(env).resolve(negotiation).join());
+
+    assertInstanceOf(IllegalArgumentException.class, error.getCause());
+    assertTrue(error.getCause().getMessage().contains("Missing negotiation content"));
+  }
+
+  @Test
+  void nonProposeTemplatesAreAbortedInsteadOfBeingInterpreted() {
+    var metadata = new LinkedHashMap<>(proposePrompt(List.of(new NegotiationItem("接入端口名称", "x")))
+        .buildMetadataContent());
+    metadata.put(
+        net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+        StandardTemplates.NEGOTIATION_ABORT.uri());
+    var taskRequest =
+        TaskRequest.builder()
+            .taskId(UUID.randomUUID().toString())
+            .agentName("city")
+            .input(BusinessInput.data(SpnCasePrompts.privateLineComplaintData()))
+            .build();
+    var negotiation = requestWithMetadata(metadata, Map.of(), List.of(), taskRequest);
+
+    var reply =
+        assertInstanceOf(
+            NegotiationReply.Send.class,
+            new NegotiationStrategy(env).resolve(negotiation).join());
+
+    assertEquals(
+        NegotiationPerformative.ABORT,
+        A2atMessages.contextOf(new ReceivedMessage(reply.content(), Map.of(), List.of()))
+            .performative());
+  }
+
+  @Test
+  void tasksWithoutVerifiableStructuredInputAbortTheNegotiation() {
+    var negotiation = request(SpnCasePrompts.privateLineComplaintData()) ;
+    // A request whose TaskRequest has neither business input nor a known city must abort.
+    var unknownTask =
+        new NegotiationRequest(
+            TaskRequest.builder().taskId(UUID.randomUUID().toString()).agentName("unknown-omc").build(),
+            MessageContent.text("diagnose"),
+            negotiation.received(),
+            List.of(),
+            java.time.Duration.ofSeconds(10));
+
+    var reply =
+        assertInstanceOf(
+            NegotiationReply.Send.class, new NegotiationStrategy(env).resolve(unknownTask).join());
+
+    assertEquals(
+        NegotiationPerformative.ABORT,
+        A2atMessages.contextOf(new ReceivedMessage(reply.content(), Map.of(), List.of()))
+            .performative());
   }
 
   @Test

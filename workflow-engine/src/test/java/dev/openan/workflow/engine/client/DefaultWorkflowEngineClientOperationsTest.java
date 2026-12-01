@@ -99,6 +99,80 @@ class DefaultWorkflowEngineClientOperationsTest extends DefaultWorkflowEngineCli
     }
   }
 
+  // TC-ENG | nullTaskRequestIsRefusedBeforeAnyDispatch
+  //
+  // 输入: sendWorkflowTask(null, ...)
+  // 预期输出: 失败 future，NPE("request")，不触达 runtime
+  // 断言点: 异常消息
+  // 防回归: 空请求静默派发即失败
+  @Test
+  void nullTaskRequestIsRefusedBeforeAnyDispatch() throws Exception {
+    AtomicInteger sends = new AtomicInteger();
+    try (A2ATransport transport =
+        new A2ATransport(
+            List.of(card()),
+            runtime(
+                params -> {
+                  sends.incrementAndGet();
+                  return List.of();
+                }),
+            WorkflowEngineClientConfig.builder().build())) {
+      DefaultWorkflowEngineClient client = new DefaultWorkflowEngineClient(transport, cfg());
+      var refused =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  client
+                      .sendWorkflowTask(
+                          null,
+                          MessageContent.text("x"),
+                          request ->
+                              java.util.concurrent.CompletableFuture.completedFuture(
+                                  new NegotiationReply.Send(MessageContent.text("y"))),
+                          null)
+                      .get(2, TimeUnit.SECONDS));
+      assertTrue(refused.getCause() instanceof NullPointerException);
+      assertEquals("request", refused.getCause().getMessage());
+      assertEquals(0, sends.get(), "no runtime send for a null request");
+    }
+  }
+
+  // TC-ENG | aThrowingInvocationCallbackIsContained
+  //
+  // 输入: invocationEvents 回调对所有事件抛 RuntimeException，远端直接 COMPLETED
+  // 预期输出: 异常被 client 容错吞掉并告警，结果照常返回
+  // 断言点: 终态 COMPLETED
+  // 防回归: 观察者异常炸掉派发即失败
+  @Test
+  void aThrowingInvocationCallbackIsContained() throws Exception {
+    AgentCard card = card();
+    A2AJavaClientRuntime runtime =
+        runtime(
+            params ->
+                List.of(
+                    response(params, TaskState.TASK_STATE_COMPLETED, MessageContent.text("ok"))));
+    try (A2ATransport transport =
+        new A2ATransport(List.of(card), runtime, WorkflowEngineClientConfig.builder().build())) {
+      DefaultWorkflowEngineClient client = new DefaultWorkflowEngineClient(transport, cfg());
+      SendMessageResult result =
+          client
+              .sendTask(
+                  "test",
+                  MessageContent.text("hi"),
+                  request ->
+                      java.util.concurrent.CompletableFuture.completedFuture(
+                          new NegotiationReply.Send(MessageContent.text("x"))),
+                  new EventCallback() {
+                    @Override
+                    public void onEvent(String type, Map<String, Object> data) {
+                      throw new RuntimeException("callback boom");
+                    }
+                  })
+              .get(5, TimeUnit.SECONDS);
+      assertEquals("TASK_STATE_COMPLETED", result.getTaskState());
+    }
+  }
+
   // TC-ENG-562 | 首响应任务 id 为 null/空白/contextId 不匹配 → "Remote task/context identity changed"
   //
   // 输入: 三种畸形 TaskEvent

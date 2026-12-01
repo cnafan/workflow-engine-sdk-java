@@ -35,6 +35,7 @@ import dev.openan.workflow.engine.examples.testsupport.OfflineA2ATLlmClient;
 import dev.openan.workflow.engine.examples.workbench.WorkbenchControlPoint;
 import dev.openan.workflow.engine.model.MessageContent;
 import dev.openan.workflow.engine.model.SendMessageResult;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -666,6 +667,89 @@ class EmbeddedA2AServerTest {
   }
 
   @Test
+  void unknownRoutesAndBadQueryParametersFailWithoutADiagnosis() throws Exception {
+    HttpClient http = HttpClient.newBuilder().sslContext(createTrustAllSslContext()).build();
+    var notFound =
+        http.send(
+            HttpRequest.newBuilder()
+                .uri(URI.create("https://127.0.0.1:" + port + "/no-such-route"))
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+    assertEquals(404, notFound.statusCode());
+
+    var badPageSize =
+        http.send(
+            HttpRequest.newBuilder()
+                .uri(URI.create("https://127.0.0.1:" + port + "/tasks?pageSize=abc"))
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+    assertEquals(400, badPageSize.statusCode());
+    assertEquals(
+        "INVALID_ARGUMENT",
+        mapper.readTree(badPageSize.body()).path("error").path("status").asText());
+
+    var badFlag =
+        http.send(
+            HttpRequest.newBuilder()
+                .uri(URI.create("https://127.0.0.1:" + port + "/tasks?includeArtifacts=maybe"))
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+    assertEquals(400, badFlag.statusCode());
+
+    var validQuery =
+        http.send(
+            HttpRequest.newBuilder()
+                .uri(URI.create(
+                    "https://127.0.0.1:" + port + "/tasks?includeArtifacts=true&pageSize=2"))
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, validQuery.statusCode());
+  }
+
+  @Test
+  void pathPrefixExtractionFallsBackToRootForUnusableInterfaceUrls() throws Exception {
+    int fallbackPort = 29300 + (int) (Math.random() * 200);
+    Map<String, Object> pathlessCard =
+        Map.of(
+            "name", "Pathless Agent",
+            "description", "test",
+            "provider", Map.of("organization", "test", "url", ""),
+            "version", "1.0.0",
+            "capabilities",
+                Map.of(
+                    "streaming", true, "pushNotifications", false, "extendedAgentCard", false,
+                    "extensions", List.of()),
+            "defaultInputModes", List.of("text/plain"),
+            "defaultOutputModes", List.of("text/plain"),
+            "skills", List.of(Map.of("id", "t", "name", "t", "description", "t", "tags", List.of())),
+            "supportedInterfaces",
+                List.of(
+                    Map.of(
+                        "protocolBinding", "HTTP+JSON",
+                        "protocolVersion", "1.0",
+                        "url", "https://127.0.0.1:" + fallbackPort,
+                        "tenant", "")));
+    try (JdkHttpA2AServer pathless =
+        new JdkHttpA2AServer("127.0.0.1", fallbackPort, pathlessCard, new RecordingCity1())) {
+      pathless.start();
+      HttpClient http = HttpClient.newBuilder().sslContext(createTrustAllSslContext()).build();
+      var card =
+          http.send(
+              HttpRequest.newBuilder()
+                  .uri(URI.create("https://127.0.0.1:" + fallbackPort + "/"))
+                  .GET()
+                  .build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, card.statusCode());
+      assertEquals("Pathless Agent", mapper.readTree(card.body()).path("name").asText());
+    }
+  }
+
+  @Test
   void taskRouteParserDecodesExactlyOnePathSegment() {
     assertEquals(
         "task id+/city", JdkHttpA2AServer.taskIdFromPath("/tasks/task%20id%2B%2Fcity", null));
@@ -673,6 +757,294 @@ class EmbeddedA2AServerTest {
     assertNull(JdkHttpA2AServer.taskIdFromPath("/other/task", null));
     assertNull(JdkHttpA2AServer.taskIdFromPath("/tasks/a/b", null));
     assertNull(JdkHttpA2AServer.taskIdFromPath("/tasks/id:subscribe", ":cancel"));
+    IllegalArgumentException invalidEncoding =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JdkHttpA2AServer.taskIdFromPath("/tasks/%zz", null));
+    assertTrue(invalidEncoding.getMessage().contains("Invalid encoded task id"));
+  }
+
+  @Test
+  void launcherResourcePathResolvesResourcesAndReportsMissingCredentialsClearly() throws Exception {
+    String path = OmcAgentLauncher.resourcePath("agentcard/spn_domain_agent_city1.json");
+    assertTrue(path.endsWith("spn_domain_agent_city1.json"));
+
+    IllegalStateException error =
+        assertThrows(
+            IllegalStateException.class,
+            () -> OmcAgentLauncher.resourcePath("agentcard/no-such-card.json"));
+    assertTrue(
+        error.getMessage().contains("spn_agent_credentials.example.json"),
+        "the missing-resource error must explain the credentials setup: " + error.getMessage());
+  }
+
+  private static Map<String, Object> cardMapWithSecurity(String name, int port) {
+    Map<String, Object> card = new java.util.LinkedHashMap<>();
+    card.put("name", name);
+    card.put("description", "test");
+    card.put("provider", Map.of("organization", "test", "url", ""));
+    card.put("version", "1.0.0");
+    card.put(
+        "capabilities",
+        Map.of(
+            "streaming",
+            true,
+            "pushNotifications",
+            false,
+            "extendedAgentCard",
+            false,
+            "extensions",
+            List.of()));
+    card.put(
+        "securitySchemes",
+        Map.of(
+            "bearerAuth",
+            Map.of(
+                "httpAuthSecurityScheme",
+                Map.of(
+                    "scheme",
+                    "Bearer",
+                    "description",
+                    "login via the demo oauth token endpoint"))));
+    card.put(
+        "securityRequirements", List.of(Map.of("schemes", Map.of("bearerAuth", Map.of()))));
+    card.put("defaultInputModes", List.of("text/plain"));
+    card.put("defaultOutputModes", List.of("text/plain"));
+    card.put(
+        "skills", List.of(Map.of("id", "t", "name", "t", "description", "t", "tags", List.of())));
+    card.put(
+        "supportedInterfaces",
+        List.of(
+            Map.of(
+                "protocolBinding",
+                "HTTP+JSON",
+                "protocolVersion",
+                "1.0",
+                "url",
+                "https://127.0.0.1:" + port,
+                "tenant",
+                "")));
+    return card;
+  }
+
+  @Test
+  void loginEndpointAnswersMethodBodyAndCredentialVariants() throws Exception {
+    int loginPort = 28700 + (int) (Math.random() * 200);
+    Map<String, Object> securedCard = cardMapWithSecurity("Secured Agent", loginPort);
+    try (JdkHttpA2AServer secured =
+        new JdkHttpA2AServer("127.0.0.1", loginPort, securedCard, new RecordingCity1())) {
+      secured.start();
+      HttpClient http = HttpClient.newBuilder().sslContext(createTrustAllSslContext()).build();
+      String loginUrl = "https://127.0.0.1:" + loginPort + "/rest/plat/smapp/v1/oauth/token";
+
+      var wrongMethod =
+          http.send(
+              HttpRequest.newBuilder().uri(URI.create(loginUrl)).GET().build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(405, wrongMethod.statusCode());
+
+      var malformedBody =
+          http.send(
+              HttpRequest.newBuilder()
+                  .uri(URI.create(loginUrl))
+                  .header("Content-Type", "application/json")
+                  .PUT(HttpRequest.BodyPublishers.ofString("not-json"))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(400, malformedBody.statusCode());
+
+      var badCredentials =
+          http.send(
+              HttpRequest.newBuilder()
+                  .uri(URI.create(loginUrl))
+                  .header("Content-Type", "application/json")
+                  .PUT(HttpRequest.BodyPublishers.ofString(
+                      "{\"userName\":\"admin\",\"value\":\"wrong\"}"))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(401, badCredentials.statusCode());
+
+      var accepted =
+          http.send(
+              HttpRequest.newBuilder()
+                  .uri(URI.create(loginUrl))
+                  .header("Content-Type", "application/json")
+                  .PUT(HttpRequest.BodyPublishers.ofString(
+                      "{\"userName\":\"admin\",\"value\":\"Admin@123\"}"))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, accepted.statusCode());
+      assertTrue(accepted.body().contains("accessSession"));
+    }
+  }
+
+  @Test
+  void messageSendRouteAnswersAValidRestRequest() throws Exception {
+    HttpClient http = HttpClient.newBuilder().sslContext(createTrustAllSslContext()).build();
+    // The HTTP+JSON REST binding takes the MessageSendParams JSON directly (proto-compatible).
+    // A new task is created server-side when no taskId is supplied.
+    String body =
+        "{\"message\":"
+            + "{\"messageId\":\"m-rest-1\",\"role\":\"ROLE_USER\","
+            + "\"contextId\":\"c-rest-1\","
+            + "\"parts\":[{\"text\":\"hello rest\"}]}}";
+    HttpRequest request =
+        HttpRequest.newBuilder()
+            .uri(URI.create("https://127.0.0.1:" + port + "/message:send"))
+            .header("Content-Type", "application/a2a+json")
+            .header("A2A-Version", "1.0")
+            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .build();
+
+    HttpResponse<String> resp = http.send(request, HttpResponse.BodyHandlers.ofString());
+
+    assertEquals(
+        200,
+        resp.statusCode(),
+        "the REST send route must answer a result: status="
+            + resp.statusCode()
+            + " body="
+            + resp.body());
+    assertEquals(
+        "application/a2a+json", resp.headers().firstValue("Content-Type").orElseThrow());
+    // The HTTP+JSON binding answers with the task/message JSON directly (no JSON-RPC envelope).
+    var root = mapper.readTree(resp.body());
+    assertTrue(root.isObject(), "the REST send must answer a task JSON object: " + resp.body());
+    assertTrue(
+        root.has("task") || root.has("status") || root.has("role"),
+        "the answered object carries the task result: " + resp.body());
+  }
+
+  @Test
+  void streamingRoutesRefuseAgentsWithoutStreamingCapability() throws Exception {
+    int plainPort = 28900 + (int) (Math.random() * 200);
+    Map<String, Object> plainCard =
+        Map.of(
+            "name", "Plain Agent",
+            "description", "test",
+            "provider", Map.of("organization", "test", "url", ""),
+            "version", "1.0.0",
+            "capabilities",
+                Map.of(
+                    "streaming",
+                    false,
+                    "pushNotifications",
+                    false,
+                    "extendedAgentCard",
+                    false,
+                    "extensions",
+                    List.of()),
+            "defaultInputModes", List.of("text/plain"),
+            "defaultOutputModes", List.of("text/plain"),
+            "skills", List.of(Map.of("id", "t", "name", "t", "description", "t", "tags", List.of())),
+            "supportedInterfaces",
+                List.of(
+                    Map.of(
+                        "protocolBinding",
+                        "HTTP+JSON",
+                        "protocolVersion",
+                        "1.0",
+                        "url",
+                        "https://127.0.0.1:" + plainPort,
+                        "tenant",
+                        "")));
+    try (JdkHttpA2AServer plain =
+        new JdkHttpA2AServer("127.0.0.1", plainPort, plainCard, new RecordingCity1())) {
+      plain.start();
+      HttpClient http = HttpClient.newBuilder().sslContext(createTrustAllSslContext()).build();
+      HttpResponse<String> resp =
+          http.send(
+              HttpRequest.newBuilder()
+                  .uri(URI.create("https://127.0.0.1:" + plainPort + "/message:stream"))
+                  .header("Content-Type", "application/a2a+json")
+                  .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                  .build(),
+              HttpResponse.BodyHandlers.ofString());
+      // UnsupportedOperationError maps onto the A2A error envelope (HTTP 400 + UNIMPLEMENTED).
+      assertEquals(
+          "UNIMPLEMENTED",
+          mapper.readTree(resp.body()).path("error").path("status").asText(),
+          "non-streaming agents must refuse message:stream: status="
+              + resp.statusCode()
+              + " body="
+              + resp.body());
+    }
+  }
+
+  @Test
+  void missingKeystoreFailsTheConstructorWithALocatedMessage() {
+    int badPort = 29100 + (int) (Math.random() * 200);
+    IOException error =
+        assertThrows(
+            IOException.class,
+            () ->
+                new JdkHttpA2AServer(
+                    "127.0.0.1",
+                    badPort,
+                    cardMapWithSecurity("Broken Keystore Agent", badPort),
+                    new RecordingCity1(),
+                    "no-such-keystore.p12",
+                    "changeit"));
+    assertTrue(error.getMessage().contains("Failed to init SSL context"));
+  }
+
+  @Test
+  void startingAnAlreadyStartedServerInterruptsTheEventBusAndRethrows() throws Exception {
+    assertThrows(RuntimeException.class, server::start, "the second start must fail fast");
+
+    server.close();
+    server = null;
+  }
+
+  @Test
+  void closeCompletesEvenWhenTheCallerThreadIsInterrupted() throws Exception {
+    SendMessageResult pending = startIncomplete();
+    Thread.currentThread().interrupt();
+
+    // Shutdown must stay interrupt-tolerant: the call completes instead of
+    // surfacing InterruptedException or hanging. The caller's interrupt flag is
+    // deliberately not asserted - the JDK HTTP server's stop path may consume it,
+    // so "preserve the flag" is not a contract this class can promise.
+    try {
+      server.close();
+      server = null;
+    } finally {
+      Thread.interrupted();
+    }
+
+    assertEquals("TASK_STATE_INPUT_REQUIRED", pending.getTaskState());
+  }
+
+  @Test
+  void subscribedTaskStreamsDeliverSseEventsUntilTheTaskIsCanceled() throws Exception {
+    SendMessageResult pending = startIncomplete();
+    HttpClient http = HttpClient.newBuilder().sslContext(createTrustAllSslContext()).build();
+    HttpRequest subscribe =
+        HttpRequest.newBuilder()
+            .uri(URI.create("https://127.0.0.1:" + port + "/tasks/" + pending.getTask().id() + ":subscribe"))
+            .header("A2A-Version", "1.0")
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build();
+
+    java.util.concurrent.CompletableFuture<HttpResponse<java.util.stream.Stream<String>>> future =
+        http.sendAsync(subscribe, HttpResponse.BodyHandlers.ofLines());
+    HttpResponse<java.util.stream.Stream<String>> response = future.get(10, java.util.concurrent.TimeUnit.SECONDS);
+
+    assertEquals(200, response.statusCode());
+    assertEquals("text/event-stream", response.headers().firstValue("Content-Type").orElseThrow());
+
+    List<String> lines = new java.util.ArrayList<>();
+    java.util.Iterator<String> iterator = response.body().iterator();
+    long deadline = System.currentTimeMillis() + 10_000;
+    // The SDK replays the current task snapshot first; cancel below ends the stream.
+    client.cancelTask(AGENT_NAME, pending.getTask().id()).join();
+    while (iterator.hasNext() && System.currentTimeMillis() < deadline && lines.size() < 40) {
+      lines.add(iterator.next());
+    }
+    assertTrue(lines.stream().anyMatch(line -> line.startsWith("id:")), "SSE frames carry ids");
+    assertTrue(
+        lines.stream().anyMatch(line -> line.contains("CANCELED")),
+        "the stream must end with the terminal CANCELED event: " + lines);
   }
 
   @Test

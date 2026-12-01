@@ -19,9 +19,11 @@
 package dev.openan.workflow.engine.examples.demo;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.openan.workflow.engine.model.SendMessageResult;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class SpringSpnDemoTest {
@@ -37,5 +39,22 @@ class SpringSpnDemoTest {
         () ->
             SpringSpnDemo.requireCompleted(
                 SendMessageResult.builder().taskState("TASK_STATE_FAILED").text("failed").build()));
+    assertThrows(
+        IllegalStateException.class,
+        () -> SpringSpnDemo.requireCompleted(null),
+        "a null result must fail loudly, not pass silently");
   }
+
+  @Test
+  void demoPropertiesCarryTheNegotiationSwitchAndScenarioFlag() {
+    Map<String, Object> enabled =
+        Map.of("a2a.demo-negotiation-enabled", Boolean.TRUE, "a2a.spn-demo", Boolean.TRUE);
+    Map<String, Object> disabled =
+        Map.of("a2a.demo-negotiation-enabled", Boolean.FALSE, "a2a.spn-demo", Boolean.TRUE);
+    assertEquals(enabled, SpringSpnDemo.demoProperties(true));
+    assertEquals(disabled, SpringSpnDemo.demoProperties(false));
+  }
+
+  // executionId() and workbenchEndpoint() are private helpers only reachable through run(),
+  // which starts the full Spring Boot + OMC demo stack; they are registered as not unit-testable.
 }

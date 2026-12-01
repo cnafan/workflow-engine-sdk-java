@@ -131,6 +131,64 @@ class WorkbenchNotificationLifecycleTest {
     }
   }
 
+  @Test
+  void constructorRejectsNonPositiveNotificationAckTimeout() {
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new WorkbenchExtensionLifecycle(
+                    null, true, OfflineA2ATLlmClient.envPath(), () -> null, null,
+                    null, false, false, 100, 1000, "agent", 0));
+    assertEquals("notificationAckTimeoutSeconds must be positive", error.getMessage());
+  }
+
+  @Test
+  void shortConstructorKeepsTheDocumentedDefaultAckTimeout() {
+    var lifecycle =
+        new WorkbenchExtensionLifecycle(
+            null, true, OfflineA2ATLlmClient.envPath(), () -> null, null);
+    try {
+      assertFalse(lifecycle.isActive());
+    } finally {
+      lifecycle.close();
+    }
+  }
+
+  @Test
+  void runtimeSupplierMustCreateIndependentInstancesAndCleanupFailuresAreLoggedNotFatal() {
+    AtomicReference<Integer> closes = new AtomicReference<>(0);
+    A2AJavaClientRuntime shared =
+        new A2AJavaClientRuntime() {
+          @Override
+          public Iterable<ClientEvent> sendMessage(
+              AgentCard card,
+              MessageSendParams params,
+              ClientCallContext callContext,
+              Consumer<ClientEvent> eventSink,
+              Consumer<String> logSink) {
+            return List.of();
+          }
+
+          @Override
+          public void close() {
+            closes.set(closes.get() + 1);
+            throw new IllegalStateException("close failure must not mask the original error");
+          }
+        };
+    var lifecycle =
+        new WorkbenchExtensionLifecycle(
+            null, true, OfflineA2ATLlmClient.envPath(), () -> shared, null,
+            null, true, false, 100, 1000, null, 5);
+    IllegalStateException error = assertThrows(IllegalStateException.class, lifecycle::start);
+    assertTrue(
+        error.getMessage().contains("independent Authorization-T and Notification-T instances"));
+    assertTrue(
+        closes.get() >= 1,
+        "the shared runtime is closed on every cleanup path even when close() throws");
+    assertFalse(lifecycle.isActive());
+  }
+
   private static final class Scenario implements AutoCloseable {
     final SimulatedRuntime authorization = new SimulatedRuntime(false);
     final SimulatedRuntime notification = new SimulatedRuntime(true);
