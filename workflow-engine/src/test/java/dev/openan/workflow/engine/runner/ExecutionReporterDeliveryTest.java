@@ -34,6 +34,9 @@ import com.sun.net.httpserver.HttpServer;
 import dev.openan.workflow.engine.model.Task;
 import dev.openan.workflow.engine.model.Workflow;
 import dev.openan.workflow.engine.model.WorkflowStep;
+import dev.openan.workflow.engine.registry.CenterExecutionReporting;
+import dev.openan.workflow.engine.registry.HttpAuthProvider;
+import dev.openan.workflow.engine.registry.LoadPsop;
 import dev.openan.workflow.engine.registry.OrchestrationAccountAuth;
 import dev.openan.workflow.engine.registry.TlsPolicy;
 import dev.openan.workflow.engine.runner.ExecutionReporter.DeliveryStatus;
@@ -123,6 +126,109 @@ class ExecutionReporterDeliveryTest {
       }
     } finally {
       server.stop(0);
+    }
+  }
+
+  // TC-ENG | theReportingBuiltFromForPsopDelegatesUnauthorizedHandlingToTheHostAuth
+  //
+  // 输入: CenterExecutionReporting.forPsop 构建的 reporter 向一个恒回 401 的中心发批
+  // 预期输出: 401 时回调宿主自带的 HttpAuthProvider.onUnauthorized；宿主拒绝刷新则按凭据退避重试
+  // 断言点: onUnauthorized 被调用且收到实际发出的头；awaitDelivery 为 PENDING（未确认）
+  // 防回归: 自动上报旁路宿主认证决策即失败
+  @Test
+  void theReportingBuiltFromForPsopDelegatesUnauthorizedHandlingToTheHostAuth(@TempDir Path spool)
+      throws Exception {
+    var server = server();
+    var refusals = new AtomicInteger();
+    var sentHeaders = new ConcurrentLinkedQueue<Map<String, String>>();
+    server.createContext(
+        "/api/v1/execution-events",
+        exchange -> {
+          try (exchange) {
+            JsonNode batch = readBatch(exchange);
+            exchange
+                .getRequestHeaders()
+                .forEach(
+                    (name, values) -> {
+                      if ("Authorization".equalsIgnoreCase(name)) {
+                        sentHeaders.add(Map.of("Authorization", values.get(0)));
+                      }
+                    });
+            refusals.incrementAndGet();
+            reply(exchange, 401, Map.of("code", "TOKEN_EXPIRED"));
+          }
+        });
+    server.start();
+    try {
+      var refreshAttempts = new AtomicInteger();
+      HttpAuthProvider hostAuth =
+          new HttpAuthProvider() {
+            @Override
+            public Map<String, String> headers(URI uri) {
+              return Map.of("Authorization", "Bearer host-token");
+            }
+
+            @Override
+            public boolean onUnauthorized(URI uri, Map<String, String> rejectedHeaders) {
+              refreshAttempts.incrementAndGet();
+              return "Bearer host-token".equals(rejectedHeaders.get("Authorization"));
+            }
+          };
+      String center = "http://127.0.0.1:" + server.getAddress().getPort();
+      var reporting = new CenterExecutionReporting(center, hostAuth, TlsPolicy.insecure(), spool);
+      try {
+        String identity = "urn:openan:host:identity-" + "e".repeat(64);
+        ExecutionReporter reporter =
+            reporting.forPsop(new LoadPsop.LoadedPsop(workflow(), identity));
+        assertNotNull(reporter);
+        String id = UUID.randomUUID().toString();
+        reporter.begin(workflow(), id, null, null, null).finish("succeeded");
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline && refreshAttempts.get() == 0) {
+          Thread.sleep(50);
+        }
+        assertEquals(1, refreshAttempts.get(), "one refresh attempt per refused batch");
+        assertEquals("Bearer host-token", sentHeaders.element().get("Authorization"));
+        // The host declined to refresh, so the batch backs off unconfirmed — never a hard failure.
+        assertEquals(DeliveryStatus.PENDING, reporter.awaitDelivery(id, Duration.ofMillis(300)));
+        assertTrue(refusals.get() > 0);
+      } finally {
+        reporting.close();
+      }
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  // TC-ENG | anAuthProviderFailureBacksOffInsteadOfSpinning
+  //
+  // 输入: HttpAuthProvider.headers() 在每次构建请求头时抛 RuntimeException
+  // 预期输出: 发送线程按凭据退避重试（30s），事件留在 spool，宿主不崩
+  // 断言点: awaitDelivery 为 PENDING；pending 文件保留
+  // 防回归: 认证供应方异常导致紧循环重试或宿主失败即失败
+  @Test
+  void anAuthProviderFailureBacksOffInsteadOfSpinning(@TempDir Path spool) throws Exception {
+    var auth =
+        new HttpAuthProvider() {
+          @Override
+          public Map<String, String> headers(URI uri) {
+            throw new IllegalStateException("credential store unavailable");
+          }
+        };
+    String id = UUID.randomUUID().toString();
+    try (var reporter =
+        new ExecutionReporter(
+            URI.create("http://127.0.0.1:1/api/v1/execution-events"),
+            auth,
+            SOURCE,
+            spool,
+            ContentCapture.DISABLED,
+            HttpClient.newHttpClient())) {
+      reporter.begin(workflow(), id, null, null, null).finish("succeeded");
+      assertEquals(
+          DeliveryStatus.PENDING,
+          reporter.awaitDelivery(id, Duration.ofMillis(500)),
+          "a failing credential source backs off without ever failing the host");
     }
   }
 

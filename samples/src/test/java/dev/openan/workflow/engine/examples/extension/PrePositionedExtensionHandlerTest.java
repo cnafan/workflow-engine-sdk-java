@@ -540,6 +540,106 @@ class PrePositionedExtensionHandlerTest {
   // Local fakes for driving handle() without an embedded server
   // ------------------------------------------------------------------
 
+  // TC-ENG | anUnknownExtensionUriIsRejectedWithoutBusinessStateChanges
+  //
+  // 输入: 非空 payload 挂在未知的扩展 URI 下
+  // 预期输出: 任务 FAILED（"Unsupported A2A-T extension URI"），业务状态不变
+  // 断言点: FAILED 事件 + 授权策略原样
+  // 防回归: 未知扩展落进某个业务分支即失败
+  @Test
+  void anUnknownExtensionUriIsRejectedWithoutBusinessStateChanges() throws Exception {
+    PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+    handler.applyAuthorization(SpnCasePrompts.addAuthorizationData(), "template", "test");
+    AuthorizationPolicy existing = handler.getAuthorizationPolicy();
+    RecordingEventQueue queue = new RecordingEventQueue();
+
+    handler.handle(
+        requestContextWithMetadata(
+            Map.of("urn:example:unknown-extension", "not a blank payload at all")),
+        new AgentEmitter(context().build(), queue),
+        "urn:example:unknown-extension",
+        "test");
+
+    assertSame(existing, handler.getAuthorizationPolicy());
+    assertTrue(
+        queue.events().stream()
+            .anyMatch(
+                event ->
+                    event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent status
+                        && status.status().state()
+                            == org.a2aproject.sdk.spec.TaskState.TASK_STATE_FAILED),
+        "an unknown extension must fail the task: " + queue.events());
+  }
+
+  // TC-ENG | anUnsupportedAuthorizationOperationIsRejected
+  //
+  // 输入: validatedData 的操作类型不在 ADD/QUERY/REMOVE 之列
+  // 预期输出: applyAuthorization 抛 IllegalArgumentException
+  // 断言点: 异常类型 + 消息含操作名
+  // 防回归: 未知操作被静默放行即失败
+  @Test
+  void anUnsupportedAuthorizationOperationIsRejected() {
+    PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                handler.applyAuthorization(
+                    Map.of(
+                        AuthorizationPolicy.OPERATION_TYPE_FIELD, "导出授权策略",
+                        AuthorizationPolicy.POLICY_LIST_FIELD, "1. 业务场景是业务投诉诊断"),
+                    "template",
+                    "test"));
+    assertTrue(error.getMessage().contains("Unsupported Authorization-T operation"));
+  }
+
+  // TC-ENG | anUnusableValidatorEnvRejectsAuthorizationWithoutBusinessStateChanges
+  //
+  // 输入: a2at.env.path 指向空配置文件（A2ATServer 初始化失败）
+  // 预期输出: 授权校验拒绝（validator unavailable），业务状态不变，任务 FAILED
+  // 断言点: FAILED 事件 + 授权策略为 null
+  // 防回归: 初始化失败被当成校验通过即失败
+  @Test
+  void anUnusableValidatorEnvRejectsAuthorizationWithoutBusinessStateChanges(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+    java.nio.file.Path emptyEnv = temp.resolve("empty.env");
+    java.nio.file.Files.writeString(
+        emptyEnv, "# no A2A-T configuration at all" + System.lineSeparator());
+    OfflineA2ATLlmClient.install();
+    String previousEnv = System.getProperty("a2at.env.path");
+    System.setProperty("a2at.env.path", emptyEnv.toString());
+    try {
+      PrePositionedExtensionHandler handler = new PrePositionedExtensionHandler();
+      RecordingEventQueue queue = new RecordingEventQueue();
+
+      handler.handle(
+          requestContextWithMetadata(
+              Map.of(
+                  A2ATExtension.AUTHORIZATION_T.uri(),
+                  "## 授权策略的操作类型\n新增授权策略\n\n## 动网操作的授权策略列表\n"
+                      + "1. 业务场景是业务投诉诊断，处置类型是业务抢通，操作名称是隧道调优，"
+                      + "有效期是2026-06-01~2030-06-18\n",
+                  net.openan.a2at.sdk.core.model.MetadataContent.TEMPLATE_URI_METADATA_KEY,
+                  StandardTemplates.AUTHORIZATION_POLICY_MANAGEMENT.uri())),
+          new AgentEmitter(context().build(), queue),
+          A2ATExtension.AUTHORIZATION_T.uri(),
+          "test");
+
+      assertNull(handler.getAuthorizationPolicy());
+      assertTrue(
+          queue.events().stream()
+              .anyMatch(
+                  event ->
+                      event instanceof org.a2aproject.sdk.spec.TaskStatusUpdateEvent status
+                          && status.status().state()
+                              == org.a2aproject.sdk.spec.TaskState.TASK_STATE_FAILED),
+          "an unusable validator must reject the authorization: " + queue.events());
+    } finally {
+      if (previousEnv == null) System.clearProperty("a2at.env.path");
+      else System.setProperty("a2at.env.path", previousEnv);
+    }
+  }
+
   @Test
   void handleRejectsWrongTemplateBlankValidatorOutputAndUnknownExtensions() throws Exception {
     withOfflineEnv(
@@ -711,7 +811,6 @@ class PrePositionedExtensionHandlerTest {
       Map<String, Object> metadata) throws Exception {
     return requestContextWith(messageWithMetadata(metadata));
   }
-
   private static final class RecordingEventQueue
       extends org.a2aproject.sdk.server.events.EventQueue {
     private final java.util.List<org.a2aproject.sdk.spec.Event> events =

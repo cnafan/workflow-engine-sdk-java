@@ -19,6 +19,7 @@
 
 package dev.openan.workflow.engine.registry;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -91,6 +92,38 @@ class CenterExecutionReportingSpoolTest {
       restore(CenterExecutionReporting.SPOOL_VARIABLE, previousSpool);
       restore(CenterExecutionReporting.INSTANCE_VARIABLE, previousInstance);
       deleteRecursively(root);
+    }
+  }
+
+  // TC-ENG | withoutConfigurationTheDefaultSpoolResolvesUnderTheUserHomeWithoutTouchingDisk
+  //
+  // 输入: 系统属性与环境变量都未配置 OPENAN_EXECUTION_SPOOL
+  // 预期输出: 构造时仅解析路径（回落 user.home/.openan/execution-events），不创建任何目录
+  // 断言点: 构造成功、isEnabled false、close 无异常、home 下队列目录不存在（前后状态一致）
+  // 防回归: 构造期就建目录（路径解析不惰性）即失败
+  @Test
+  void withoutConfigurationTheDefaultSpoolResolvesUnderTheUserHomeWithoutTouchingDisk() {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        System.getenv(CenterExecutionReporting.SPOOL_VARIABLE) == null,
+        "the host sets OPENAN_EXECUTION_SPOOL, so the user-home default cannot be observed here");
+    String previousSpool = System.getProperty(CenterExecutionReporting.SPOOL_VARIABLE);
+    Path defaultQueues =
+        Path.of(System.getProperty("user.home"), ".openan", "execution-events", "reporter-v1");
+    boolean queuesExistedBefore = Files.exists(defaultQueues);
+    try {
+      System.clearProperty(CenterExecutionReporting.SPOOL_VARIABLE);
+
+      var reporting =
+          new CenterExecutionReporting(
+              "http://127.0.0.1:15001", HttpAuthProvider.none(), TlsPolicy.insecure());
+      assertFalse(reporting.isEnabled(), "reporting stays off until a PSOP authorizes it");
+      reporting.close();
+      assertEquals(
+          queuesExistedBefore,
+          Files.exists(defaultQueues),
+          "constructing the reporting object resolves the default spool without creating it");
+    } finally {
+      restore(CenterExecutionReporting.SPOOL_VARIABLE, previousSpool);
     }
   }
 

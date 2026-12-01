@@ -131,6 +131,55 @@ class CenterExecutionReportingTest {
                 "ftp://127.0.0.1:15001", HttpAuthProvider.none(), TlsPolicy.insecure(), spool));
   }
 
+  // TC-ENG | aReportingIdentityThatChangesMidwayThroughTheSessionIsRefused
+  //
+  // 输入: forPsop 已用一个 identity 建立上报，随后中心返回另一个合法 identity
+  // 预期输出: 新 identity 被拒绝（返回 null），会话仍沿用第一个 reporter
+  // 断言点: 第二次 forPsop 返回 null；activeReporter 与 isEnabled 不变
+  // 防回归: identity 变更被静默接受即失败
+  @Test
+  void aReportingIdentityThatChangesMidwayThroughTheSessionIsRefused(@TempDir Path spool) {
+    var reporting =
+        new CenterExecutionReporting(CENTER, HttpAuthProvider.none(), TlsPolicy.insecure(), spool);
+    try {
+      ExecutionReporter reporter =
+          reporting.forPsop(new LoadPsop.LoadedPsop(workflow("a".repeat(64)), SOURCE));
+      assertNotNull(reporter);
+
+      String otherSource = "urn:openan:host:identity-" + "b".repeat(64);
+      assertNull(
+          reporting.forPsop(new LoadPsop.LoadedPsop(workflow("a".repeat(64)), otherSource)),
+          "an identity that changes mid-session must not be reported as");
+      assertSame(reporter, reporting.activeReporter(), "the session keeps its first identity");
+      assertTrue(reporting.isEnabled(), "the session is still reported, under the first identity");
+    } finally {
+      reporting.close();
+    }
+  }
+
+  // TC-ENG | aSpoolOwnedByAnotherReporterYieldsNoReporter
+  //
+  // 输入: 同一 spool 目录已被一个 reporter（EventSpool 文件锁）占用
+  // 预期输出: 第二个 CenterExecutionReporting 的 forPsop 返回 null 且不抛出
+  // 断言点: 返回 null + isEnabled false；上报失败不中断宿主
+  // 防回归: spool 争用直接抛 IOException 即失败
+  @Test
+  void aSpoolOwnedByAnotherReporterYieldsNoReporter(@TempDir Path spool) throws IOException {
+    var first =
+        new CenterExecutionReporting(CENTER, HttpAuthProvider.none(), TlsPolicy.insecure(), spool);
+    try (ExecutionReporter owned =
+        first.forPsop(new LoadPsop.LoadedPsop(workflow("a".repeat(64)), SOURCE))) {
+      assertNotNull(owned);
+      var second =
+          new CenterExecutionReporting(
+              CENTER, HttpAuthProvider.none(), TlsPolicy.insecure(), spool);
+      assertNull(
+          second.forPsop(new LoadPsop.LoadedPsop(workflow("a".repeat(64)), SOURCE)),
+          "a spool another host owns cannot be shared");
+      assertFalse(second.isEnabled(), "reporting stays off instead of failing the host");
+    }
+  }
+
   private static Workflow workflow(String revision) {
     Workflow workflow =
         Workflow.builder()

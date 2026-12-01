@@ -27,6 +27,7 @@ import dev.openan.workflow.engine.examples.config.WorkbenchClientProperties;
 import dev.openan.workflow.engine.examples.testsupport.ExecutorTestHarness.RecordingEventQueue;
 import dev.openan.workflow.engine.registry.HttpAuthProvider;
 import dev.openan.workflow.engine.registry.TlsPolicy;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
@@ -103,6 +104,54 @@ class SpringWorkbenchExecutorTest {
             () -> executor.flushExecutionReporting("exec-1", Duration.ofMillis(100)));
 
     assertTrue(error.getMessage().contains("did not enable reporting"));
+  }
+
+  // TC-ENG | flushRejectsAResultWithoutAnExecutionIdAndAnUnacknowledgedOutcome
+  //
+  // 输入: reporting 已启用：executionId=null，以及一个不会确认的执行 ID
+  // 预期输出: 前者抛 "No workflow execution ID"，后者按 PENDING 结果抛 "outcome PENDING"
+  // 断言点: 两个 IllegalStateException 消息
+  // 防回归: 无 ID/PENDING 被静默放行即失败
+  @Test
+  void flushRejectsAResultWithoutAnExecutionIdAndAnUnacknowledgedOutcome(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path spool) throws Exception {
+    SpringWorkbenchExecutor executor = executor();
+    var reporting =
+        new dev.openan.workflow.engine.registry.CenterExecutionReporting(
+            "http://127.0.0.1:15001",
+            dev.openan.workflow.engine.registry.HttpAuthProvider.none(),
+            dev.openan.workflow.engine.registry.TlsPolicy.insecure(),
+            spool);
+    var workflow =
+        dev.openan.workflow.engine.model.Workflow.builder()
+            .name("spring-executor")
+            .steps(java.util.List.of())
+            .build();
+    workflow.setRevision("a".repeat(64));
+    reporting.forPsop(
+        new dev.openan.workflow.engine.registry.LoadPsop.LoadedPsop(
+            workflow, "urn:openan:host:identity-" + "c".repeat(64)));
+    Field reportingField = SpringWorkbenchExecutor.class.getDeclaredField("reporting");
+    reportingField.setAccessible(true);
+    reportingField.set(executor, reporting);
+
+    try {
+      IllegalStateException noId =
+          assertThrows(
+              IllegalStateException.class,
+              () -> executor.flushExecutionReporting(null, Duration.ofMillis(100)));
+      assertTrue(noId.getMessage().contains("No workflow execution ID"), noId.getMessage());
+
+      IllegalStateException pending =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  executor.flushExecutionReporting(
+                      java.util.UUID.randomUUID().toString(), Duration.ofMillis(100)));
+      assertTrue(pending.getMessage().contains("PENDING"), pending.getMessage());
+    } finally {
+      reporting.close();
+    }
   }
 
   @Test

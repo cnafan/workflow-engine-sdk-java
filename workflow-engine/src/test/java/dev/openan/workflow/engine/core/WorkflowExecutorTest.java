@@ -1760,4 +1760,62 @@ class WorkflowExecutorTest {
     assertEquals("remote", negotiated.get().getStepName());
     assertEquals("work", negotiated.get().getInstruction());
   }
+
+  // TC-ENG | aListenerThatCancelsAtDispatchTimeReportsTheTaskCancelled
+  //
+  // 输入: 事件监听器在 TASK_REQUEST 时调用 requestCancellation()
+  // 预期输出: 派发被取消：task 以 CANCELLED 状态上报，run 以 CancellationException 结束
+  // 断言点: TASK_STATUS_CHANGED 携带 status=cancelled；join 抛 CancellationException
+  // 防回归: 派发窗口内的取消丢失任务（悬挂或误报成功）即失败
+  @Test
+  void aListenerThatCancelsAtDispatchTimeReportsTheTaskCancelled() {
+    java.util.concurrent.atomic.AtomicReference<WorkflowExecutor> executor =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    List<Map<String, Object>> statusChanges = Collections.synchronizedList(new ArrayList<>());
+    EventCallback cancellingListener =
+        new EventCallback() {
+          @Override
+          public void onEvent(String type, Map<String, Object> data) {
+            if ("task_request".equals(type) && executor.get() != null) {
+              executor.get().requestCancellation();
+            }
+            if ("task_status_changed".equals(type)) {
+              statusChanges.add(data);
+            }
+          }
+        };
+    Workflow workflow =
+        Workflow.builder()
+            .name("cancel-at-dispatch")
+            .steps(
+                List.of(
+                    WorkflowStep.builder()
+                        .name("diagnose")
+                        .stepType(StepType.SELF_LOOP)
+                        .subtasks(List.of(task("local", "diagnose")))
+                        .build()))
+            .build();
+    var run =
+        new WorkflowExecutor(
+            workflow,
+            ControlPoint.builder()
+                .onSelfTask(
+                    request -> CompletableFuture.completedFuture(TaskResult.success(List.of("ok"))))
+                .build(),
+            new StubWorkflowEngineClient(),
+            cancellingListener,
+            "",
+            "en");
+    executor.set(run);
+
+    var completionException =
+        assertThrows(java.util.concurrent.CompletionException.class, () -> run.run().join());
+
+    assertInstanceOf(
+        java.util.concurrent.CancellationException.class, completionException.getCause());
+    assertEquals(
+        "cancelled",
+        statusChanges.get(0).get("status"),
+        "a task cancelled at dispatch time is reported as ended, not left hanging");
+  }
 }

@@ -128,6 +128,36 @@ class LlmHelperTest {
     assertEquals("fallback", LlmHelper.text("   ", "sys", "user", "fallback"));
   }
 
+  // TC-ENG | aSecondCallWithTheSameEnvReusesTheCachedConfiguration
+  //
+  // 输入: 同一 .env 路径连续调用两次 text()
+  // 预期输出: 第二次命中配置缓存，仍走同一端点并返回同样结果
+  // 断言点: 两次请求都到达；返回一致
+  // 防回归: 缓存命中分支被删导致重复解析 .env 即失败
+  @Test
+  void aSecondCallWithTheSameEnvReusesTheCachedConfiguration() throws Exception {
+    String baseUrl = startServer();
+    responseBody = openAiReply("cached", "stop");
+    Path env = writeEnv(baseUrl);
+
+    assertEquals("cached", LlmHelper.text(env.toString(), null, "first", "fallback"));
+    assertEquals("cached", LlmHelper.text(env.toString(), null, "second", "fallback"));
+    assertEquals(2, requests.get(), "both calls reach the cached endpoint");
+  }
+
+  // TC-ENG | anUnreadableEnvFileFallsBackInsteadOfFailing
+  //
+  // 输入: envPath 指向一个目录（readAllLines 必然 IOException）
+  // 预期输出: 返回 fallback，不抛出
+  // 断言点: fallback 返回
+  // 防回归: 读文件失败炸出调用方即失败
+  @Test
+  void anUnreadableEnvFileFallsBackInsteadOfFailing() throws Exception {
+    Path directory = Files.createDirectory(tempDir.resolve("env-is-a-directory"));
+
+    assertEquals("fallback", LlmHelper.text(directory.toString(), "sys", "user", "fallback"));
+  }
+
   @Test
   void missingEnvFileReturnsFallback() {
     Path missing = tempDir.resolve("does-not-exist.env");

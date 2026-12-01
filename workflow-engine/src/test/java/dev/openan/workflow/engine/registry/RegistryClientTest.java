@@ -75,6 +75,72 @@ class RegistryClientTest {
         () -> new RegistryClient("http://localhost", true, Duration.ZERO));
   }
 
+  // TC-ENG | aFailedRegistryResponseSurfacesAsRequestFailure
+  //
+  // 输入: 注册中心返回 500
+  // 预期输出: fetchAgentCards 抛 IllegalStateException（含状态信息）
+  // 断言点: 异常类型 + 消息含 500
+  // 防回归: 非成功响应被静默吞掉即失败
+  @Test
+  void aFailedRegistryResponseSurfacesAsRequestFailure() throws Exception {
+    var server = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          byte[] body = "boom".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(500, body.length);
+          try (var out = exchange.getResponseBody()) {
+            out.write(body);
+          }
+        });
+    server.start();
+    try {
+      var client = new RegistryClient("http://127.0.0.1:" + server.getAddress().getPort(), true);
+      dev.openan.workflow.engine.registry.HttpServiceException error =
+          assertThrows(
+              dev.openan.workflow.engine.registry.HttpServiceException.class,
+              client::fetchAgentCards);
+      assertTrue(
+          error.getMessage().contains("500"),
+          "the failure names the registry status: " + error.getMessage());
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  // TC-ENG | aFailedSingleCardLookupSurfacesAsRequestFailure
+  //
+  // 输入: 注册中心对 agent-card 查询返回 500
+  // 预期输出: fetchAgentCard 抛 HttpServiceException（含状态信息）
+  // 断言点: 异常类型 + 消息含 500
+  // 防回归: 单卡查询失败被静默吞掉即失败
+  @Test
+  void aFailedSingleCardLookupSurfacesAsRequestFailure() throws Exception {
+    var server = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          byte[] body = "boom".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(500, body.length);
+          try (var out = exchange.getResponseBody()) {
+            out.write(body);
+          }
+        });
+    server.start();
+    try {
+      var client = new RegistryClient("http://127.0.0.1:" + server.getAddress().getPort(), true);
+      dev.openan.workflow.engine.registry.HttpServiceException error =
+          assertThrows(
+              dev.openan.workflow.engine.registry.HttpServiceException.class,
+              () -> client.fetchAgentCard("Shared"));
+      assertTrue(
+          error.getMessage().contains("500"),
+          "the failure names the registry status: " + error.getMessage());
+    } finally {
+      server.stop(0);
+    }
+  }
+
   // TC-ENG | deadlineIncludesStalledResponseBody
   //
   // 输入: 目标方法的输入参数

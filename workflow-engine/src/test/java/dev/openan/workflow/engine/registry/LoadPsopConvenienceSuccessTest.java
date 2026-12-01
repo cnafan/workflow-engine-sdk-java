@@ -6,6 +6,7 @@
 package dev.openan.workflow.engine.registry;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -52,6 +53,51 @@ class LoadPsopConvenienceSuccessTest {
     try {
       Workflow wf = LoadPsop.load(base(httpServer), "wf-two");
       assertEquals("wf-two", wf.getName());
+    } finally {
+      httpServer.stop(0);
+    }
+  }
+
+  // TC-ENG | loadForExecutionUsesTheDefaultTimeoutsAndReportsTheCenterIdentity
+  //
+  // 输入: 4 参 loadForExecution（auth+tls），无 execution_reporting_source 的 PSOP
+  // 预期输出: LoadedPsop 携带工作流，reportingSource 为 null
+  // 断言点: 工作流名 + reportingSource
+  // 防回归: 便捷重载被删或身份解析漂移即失败
+  @Test
+  void loadForExecutionUsesTheDefaultTimeouts() throws Exception {
+    HttpServer httpServer = server("{\"data\":{\"name\":\"wf-exec\",\"steps\":[]}}");
+    try {
+      LoadPsop.LoadedPsop loaded =
+          LoadPsop.loadForExecution(
+              base(httpServer), "wf-exec", HttpAuthProvider.none(), TlsPolicy.insecure());
+      assertEquals("wf-exec", loaded.workflow().getName());
+      assertNull(loaded.reportingSource(), "no source offered means no reporting identity");
+    } finally {
+      httpServer.stop(0);
+    }
+  }
+
+  // TC-ENG | loadForExecutionCarriesTheCenterReportingIdentity
+  //
+  // 输入: PSOP 响应带 execution_reporting_source
+  // 预期输出: LoadedPsop.reportingSource = 中心给的 identity
+  // 断言点: reportingSource 值
+  // 防回归: 上报身份丢失导致自动上报静默关闭即失败
+  @Test
+  void loadForExecutionCarriesTheCenterReportingIdentity() throws Exception {
+    String identity = "urn:openan:host:identity-" + "b".repeat(64);
+    HttpServer httpServer =
+        server(
+            "{\"data\":{\"name\":\"wf-reported\",\"steps\":[],"
+                + "\"execution_reporting_source\":\""
+                + identity
+                + "\"}}");
+    try {
+      LoadPsop.LoadedPsop loaded =
+          LoadPsop.loadForExecution(
+              base(httpServer), "wf-reported", HttpAuthProvider.none(), TlsPolicy.insecure());
+      assertEquals(identity, loaded.reportingSource());
     } finally {
       httpServer.stop(0);
     }

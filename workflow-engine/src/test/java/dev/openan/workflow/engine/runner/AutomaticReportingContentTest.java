@@ -19,6 +19,7 @@
 
 package dev.openan.workflow.engine.runner;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -55,6 +56,87 @@ class AutomaticReportingContentTest {
   private static final String SOURCE = "urn:openan:host:identity-" + "d".repeat(64);
   private static final String CENTER = "http://127.0.0.1:15001";
   private static final ObjectMapper JSON = new ObjectMapper();
+
+  // TC-ENG | contentBudgetFactoriesKeepTheirBudgetAndOwnTheirWhitelist
+  //
+  // 输入: summaries(int) 与 all(int) 工厂
+  // 预期输出: 预算生效；summaries 无输出键，all 保留全部键
+  // 断言点: summaryChars/outputKeys
+  // 防回归: 预算工厂被删或默认值漂移即失败
+  @org.junit.jupiter.api.Test
+  void contentBudgetFactoriesKeepTheirBudgetAndOwnTheirWhitelist() {
+    ContentCapture budgeted = ContentCapture.summaries(120);
+    assertEquals(120, budgeted.summaryChars());
+    assertTrue(budgeted.enabled(), "a positive budget enables text summaries");
+    assertTrue(
+        budgeted.outputKeys() != null && budgeted.outputKeys().isEmpty(),
+        "summaries() reports no structured outputs");
+
+    ContentCapture everything = ContentCapture.all(500);
+    assertEquals(500, everything.summaryChars());
+    assertTrue(everything.outputKeys() == null, "all() keeps every output key");
+    assertTrue(everything.enabled());
+  }
+
+  // TC-ENG | anOversizedEventIsShrunkInsteadOfRejected
+  //
+  // 输入: result.summary 与顶层 summary 远超预算的事件
+  // 预期输出: fitToLimit 逐级收缩：删输出 → 截 result.summary → 顶层 summary 压成提示
+  // 断言点: 载荷回到 64KiB 内；顶层 summary ≤ SUMMARY_HINT_LENGTH
+  // 防回归: 超限事件被整体丢弃即失败
+  @org.junit.jupiter.api.Test
+  void anOversizedEventIsShrunkInsteadOfRejected() throws java.io.IOException {
+    String huge = "x".repeat(40000);
+    var data = new java.util.LinkedHashMap<String, Object>();
+    data.put(
+        "result", new java.util.LinkedHashMap<String, Object>(Map.of("summary", huge, "k", huge)));
+    data.put("summary", huge);
+    var event = new java.util.LinkedHashMap<String, Object>();
+    event.put("data", data);
+    event.put("id", "e1");
+
+    byte[] payload = ContentCapture.fitToLimit(event);
+
+    assertTrue(
+        payload.length <= ContentCapture.EVENT_BYTES_GUARD,
+        "the event fits the ingestion limit: " + payload.length);
+    @SuppressWarnings("unchecked")
+    Map<String, Object> shrunk = (Map<String, Object>) event.get("data");
+    Object hint = shrunk.get("summary");
+    // The top-level summary is reduced to a bounded hint (ContentCapture.SUMMARY_HINT_LENGTH =
+    // 200).
+    assertTrue(
+        hint instanceof String text && text.length() <= 200,
+        "the top-level summary is reduced to a hint");
+  }
+
+  // TC-ENG | untrimmableContentFallsThroughTheGradedFallback
+  //
+  // 输入: 结果摘要 + 一段收尾器无法移除的旁路内容，合计远超 64KiB
+  // 预期输出: 逐级收缩依次执行：截 result.summary → 删 result → 截顶层 summary → 移除 summary
+  // 断言点: 顶层 summary 被移除；result 摘要已被截短
+  // 防回归: 收尾链缺失一级导致事件永久超限即失败
+  @org.junit.jupiter.api.Test
+  void untrimmableContentFallsThroughTheGradedFallback() throws java.io.IOException {
+    String huge = "y".repeat(70000);
+    var data = new java.util.LinkedHashMap<String, Object>();
+    data.put("result", new java.util.LinkedHashMap<String, Object>(Map.of("summary", huge)));
+    data.put("note", huge); // shrinkPayload cannot touch this field, so trimming rounds never fit
+    var event = new java.util.LinkedHashMap<String, Object>();
+    event.put("data", data);
+    event.put("id", "e2");
+
+    ContentCapture.fitToLimit(event);
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> shrunk = (Map<String, Object>) event.get("data");
+    assertTrue(shrunk.get("summary") == null, "the top-level summary is removed last");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> result = (Map<String, Object>) shrunk.get("result");
+    assertTrue(
+        result == null || !(result.get("summary") instanceof String text) || text.length() <= 200,
+        "the result summary was truncated on the way down");
+  }
 
   @Test
   void automaticReportingKeepsTheReadableAnswerAndNoStructuredOutputs(@TempDir Path spool)
