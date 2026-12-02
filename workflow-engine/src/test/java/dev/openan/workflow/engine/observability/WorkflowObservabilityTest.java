@@ -58,7 +58,7 @@ class WorkflowObservabilityTest {
   void workflowStartTracesTheWorkflowSpanWithThePsopIdentity() {
     Observability observe = mock(Observability.class);
     ObservationSpan span = mock(ObservationSpan.class);
-    when(observe.trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(span);
+    when(observe.trace(eq("workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(span);
     Workflow workflow =
         Workflow.builder()
             .id("psop-1")
@@ -69,7 +69,7 @@ class WorkflowObservabilityTest {
     new WorkflowObservability(observe, workflow, "execution-1");
 
     ArgumentCaptor<Map<String, Object>> attributes = mapCaptor();
-    verify(observe).trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), attributes.capture());
+    verify(observe).trace(eq("workflow"), eq(SignalKind.INTERNAL), attributes.capture());
     // The span carries the psop identity. Assert the required entries rather than
     // whole-map equality: the SDK keeps adding attributes (workflow.name and
     // workflow.session_id arrived after this test was written), and an additive
@@ -83,7 +83,7 @@ class WorkflowObservabilityTest {
     ArgumentCaptor<Map<String, Object>> logged = mapCaptor();
     verify(observe)
         .log(
-            eq("gen_ai.agent.a2at.workflow"),
+            eq("workflow"),
             eq(LogSeverity.INFO),
             eq("workflow started"),
             logged.capture(),
@@ -95,12 +95,12 @@ class WorkflowObservabilityTest {
   void aWorkflowWithoutIdentityFallsBackToTheExecutionIdAndGenericType() {
     Observability observe = mock(Observability.class);
     ObservationSpan span = mock(ObservationSpan.class);
-    when(observe.trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(span);
+    when(observe.trace(eq("workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(span);
 
     new WorkflowObservability(observe, new Workflow(), "execution-42");
 
     ArgumentCaptor<Map<String, Object>> attributes = mapCaptor();
-    verify(observe).trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), attributes.capture());
+    verify(observe).trace(eq("workflow"), eq(SignalKind.INTERNAL), attributes.capture());
     assertEquals("execution-42", attributes.getValue().get("workflow.id"));
     assertEquals("workflow", attributes.getValue().get("workflow.type"));
   }
@@ -110,10 +110,8 @@ class WorkflowObservabilityTest {
     Observability observe = mock(Observability.class);
     ObservationSpan workflowSpan = mock(ObservationSpan.class);
     ObservationSpan stepSpan = mock(ObservationSpan.class);
-    when(observe.trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), anyMap()))
-        .thenReturn(workflowSpan);
-    when(observe.trace(
-            eq("a2at.step.diagnose"), eq(SignalKind.INTERNAL), anyMap(), eq(workflowSpan)))
+    when(observe.trace(eq("workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(workflowSpan);
+    when(observe.trace(eq("step.diagnose"), eq(SignalKind.INTERNAL), anyMap(), eq(workflowSpan)))
         .thenReturn(stepSpan);
     var observability = new WorkflowObservability(observe, new Workflow(), "execution-1");
     WorkflowStep step =
@@ -128,10 +126,7 @@ class WorkflowObservabilityTest {
     ArgumentCaptor<Map<String, Object>> attributes = mapCaptor();
     verify(observe)
         .trace(
-            eq("a2at.step.diagnose"),
-            eq(SignalKind.INTERNAL),
-            attributes.capture(),
-            eq(workflowSpan));
+            eq("step.diagnose"), eq(SignalKind.INTERNAL), attributes.capture(), eq(workflowSpan));
     assertContainsAll(
         Map.of(
             "workflow.step.name", "diagnose",
@@ -141,7 +136,7 @@ class WorkflowObservabilityTest {
         attributes.getValue());
     verify(observe)
         .log(
-            eq("gen_ai.agent.a2at.step"),
+            eq("step"),
             eq(LogSeverity.INFO),
             eq("step started"),
             eq(attributes.getValue()),
@@ -158,8 +153,7 @@ class WorkflowObservabilityTest {
     observability.startStep(step, 0);
 
     ArgumentCaptor<Map<String, Object>> attributes = mapCaptor();
-    verify(observe)
-        .trace(eq("a2at.step.solo"), eq(SignalKind.INTERNAL), attributes.capture(), any());
+    verify(observe).trace(eq("step.solo"), eq(SignalKind.INTERNAL), attributes.capture(), any());
     assertEquals("workflow-engine", attributes.getValue().get("workflow.step.owner_agent"));
   }
 
@@ -178,7 +172,7 @@ class WorkflowObservabilityTest {
 
     ArgumentCaptor<Map<String, Object>> attributes = mapCaptor();
     verify(observe)
-        .trace(eq("a2at.step.unnamed-owner"), eq(SignalKind.INTERNAL), attributes.capture(), any());
+        .trace(eq("step.unnamed-owner"), eq(SignalKind.INTERNAL), attributes.capture(), any());
     assertEquals("workflow-engine", attributes.getValue().get("workflow.step.owner_agent"));
   }
 
@@ -204,7 +198,7 @@ class WorkflowObservabilityTest {
     verify(stepSpan).ok();
     verify(observe)
         .log(
-            eq("gen_ai.agent.a2at.step"),
+            eq("step"),
             eq(LogSeverity.INFO),
             eq("step completed"),
             eq(attributes.getValue()),
@@ -231,12 +225,7 @@ class WorkflowObservabilityTest {
 
     verify(stepSpan).error();
     verify(observe)
-        .log(
-            eq("gen_ai.agent.a2at.step"),
-            eq(LogSeverity.ERROR),
-            eq("step failed"),
-            anyMap(),
-            eq(stepSpan));
+        .log(eq("step"), eq(LogSeverity.ERROR), eq("step failed"), anyMap(), eq(stepSpan));
     ArgumentCaptor<Map<String, Object>> metricAttributes = mapCaptor();
     verify(observe).metric(eq("step.count"), eq(1), metricAttributes.capture());
     assertEquals(
@@ -323,8 +312,7 @@ class WorkflowObservabilityTest {
   void finishWorkflowSuccessClosesTheWorkflowSpanAndReportsTheWorkflowMetrics() {
     Observability observe = mock(Observability.class);
     ObservationSpan workflowSpan = mock(ObservationSpan.class);
-    when(observe.trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), anyMap()))
-        .thenReturn(workflowSpan);
+    when(observe.trace(eq("workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(workflowSpan);
     var observability =
         new WorkflowObservability(
             observe, Workflow.builder().id("psop-1").name("spn-diagnosis").build(), "execution-1");
@@ -337,7 +325,7 @@ class WorkflowObservabilityTest {
     verify(workflowSpan).ok();
     verify(observe)
         .log(
-            eq("gen_ai.agent.a2at.workflow"),
+            eq("workflow"),
             eq(LogSeverity.INFO),
             eq("workflow completed"),
             eq(attributes.getValue()),
@@ -355,8 +343,7 @@ class WorkflowObservabilityTest {
   void finishWorkflowFailureReportsTheErrorAndTheFailedStatus() {
     Observability observe = mock(Observability.class);
     ObservationSpan workflowSpan = mock(ObservationSpan.class);
-    when(observe.trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), anyMap()))
-        .thenReturn(workflowSpan);
+    when(observe.trace(eq("workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(workflowSpan);
     var observability = new WorkflowObservability(observe, new Workflow(), "execution-1");
     var failure = new IllegalStateException("center unreachable");
 
@@ -365,7 +352,7 @@ class WorkflowObservabilityTest {
     verify(workflowSpan).error(failure);
     verify(observe)
         .log(
-            eq("gen_ai.agent.a2at.workflow"),
+            eq("workflow"),
             eq(LogSeverity.ERROR),
             eq("workflow failed"),
             anyMap(),
@@ -381,8 +368,7 @@ class WorkflowObservabilityTest {
   void finishWorkflowWithoutAnErrorButFailedMarksTheSpanErrored() {
     Observability observe = mock(Observability.class);
     ObservationSpan workflowSpan = mock(ObservationSpan.class);
-    when(observe.trace(eq("a2at.workflow"), eq(SignalKind.INTERNAL), anyMap()))
-        .thenReturn(workflowSpan);
+    when(observe.trace(eq("workflow"), eq(SignalKind.INTERNAL), anyMap())).thenReturn(workflowSpan);
     var observability = new WorkflowObservability(observe, new Workflow(), "execution-1");
 
     observability.finishWorkflow(false, null);

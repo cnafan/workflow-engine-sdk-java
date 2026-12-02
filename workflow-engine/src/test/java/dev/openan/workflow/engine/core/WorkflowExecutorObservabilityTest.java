@@ -123,7 +123,7 @@ class WorkflowExecutorObservabilityTest {
         .thenAnswer(
             invocation -> {
               String name = invocation.getArgument(0, String.class);
-              if (!name.startsWith("a2at.workflow")) {
+              if (!name.startsWith("workflow")) {
                 throw new RuntimeException("step span refused");
               }
               return span();
@@ -132,7 +132,7 @@ class WorkflowExecutorObservabilityTest {
         .thenAnswer(
             invocation -> {
               String name = invocation.getArgument(0, String.class);
-              if (!name.startsWith("a2at.workflow")) {
+              if (!name.startsWith("workflow")) {
                 throw new RuntimeException("step span refused");
               }
               return span();
