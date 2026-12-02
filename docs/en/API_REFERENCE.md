@@ -870,3 +870,7 @@ public class MyAgentExecutor implements AgentExecutor {
 ```
 
 All other beans (AgentCard, RequestHandler, RestHandler, A2AController, etc.) are auto-configured.
+
+### Workflow automation telemetry
+
+Implement `ControlPoint.workflowAutomated(success)` and `stepAutomated(stepName, success)` to provide the observed terminal automation state. Return `Boolean.TRUE` only when the application knows execution proceeded without human intervention, `Boolean.FALSE` when intervention occurred, or `null` when the state is unknown. The callbacks run at completion and should be thread-safe. They do not determine execution success. Workflow automation is emitted on the workflow span, terminal log and workflow metrics; step automation is emitted only on the step span and terminal log. These attributes require an observability SDK version that defines them.

@@ -67,6 +67,16 @@ public interface ControlPoint {
         new IllegalStateException("onNegotiation handler is required"));
   }
 
+  /** Returns a known terminal workflow automation state, or null when unknown. */
+  default Boolean workflowAutomated(boolean success) {
+    return null;
+  }
+
+  /** Returns a known terminal step automation state, or null when unknown. */
+  default Boolean stepAutomated(String stepName, boolean success) {
+    return null;
+  }
+
   /** Independent registration; omitted callbacks retain the documented defaults. */
   final class Builder {
     private Function<TaskRequest, CompletableFuture<MessageContent>> task;
