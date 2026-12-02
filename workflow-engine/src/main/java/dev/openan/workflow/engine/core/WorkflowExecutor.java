@@ -776,27 +776,27 @@ public class WorkflowExecutor {
       WorkflowObservability telemetry, AtomicBoolean finished, boolean success, Throwable error) {
     if (telemetry == null || !finished.compareAndSet(false, true)) return;
     try {
-      telemetry.finishWorkflow(success, error, workflowAutomated(success));
+      telemetry.finishWorkflow(success, error, workflowAutomated(success).orElse(null));
     } catch (RuntimeException ignored) {
       // Telemetry must not change workflow execution outcomes.
     }
   }
 
-  private Boolean workflowAutomated(boolean success) {
+  private java.util.Optional<Boolean> workflowAutomated(boolean success) {
     try {
       return controlPoint.workflowAutomated(success);
     } catch (RuntimeException error) {
       log.warn("Workflow automation state unavailable", error);
-      return null;
+      return java.util.Optional.empty();
     }
   }
 
-  private Boolean stepAutomated(String name, boolean success) {
+  private java.util.Optional<Boolean> stepAutomated(String name, boolean success) {
     try {
       return controlPoint.stepAutomated(name, success);
     } catch (RuntimeException error) {
       log.warn("Step automation state unavailable: step={}", name, error);
-      return null;
+      return java.util.Optional.empty();
     }
   }
 
@@ -816,7 +816,7 @@ public class WorkflowExecutor {
     if (telemetry == null || workflowTelemetry == null) return;
     try {
       workflowTelemetry.finishStep(
-          telemetry, success, error, stepAutomated(telemetry.name(), success));
+          telemetry, success, error, stepAutomated(telemetry.name(), success).orElse(null));
     } catch (RuntimeException ignored) {
       // Telemetry must not change workflow execution outcomes.
     }
