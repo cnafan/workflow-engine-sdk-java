@@ -48,9 +48,9 @@ public final class WorkflowObservability {
     this.workflowSessionId = executionId;
     this.workflowStartedNanos = System.nanoTime();
     this.workflowSpan =
-        observe.trace("a2at.workflow", SignalKind.INTERNAL, workflowAttributes("running"));
+        observe.trace("workflow", SignalKind.INTERNAL, workflowAttributes("running"));
     observe.log(
-        "gen_ai.agent.a2at.workflow",
+        "workflow",
         LogSeverity.INFO,
         "workflow started",
         workflowLogAttributes("running"),
@@ -62,8 +62,8 @@ public final class WorkflowObservability {
     String ownerAgent = ownerAgent(step);
     Map<String, Object> attributes = stepAttributes(name, index, ownerAgent, "running");
     ObservationSpan span =
-        observe.trace("a2at.step." + name, SignalKind.INTERNAL, attributes, workflowSpan);
-    observe.log("gen_ai.agent.a2at.step", LogSeverity.INFO, "step started", attributes, span);
+        observe.trace("step." + name, SignalKind.INTERNAL, attributes, workflowSpan);
+    observe.log("step", LogSeverity.INFO, "step started", attributes, span);
     return new StepObservation(name, index, ownerAgent, System.nanoTime(), span);
   }
 
@@ -75,7 +75,7 @@ public final class WorkflowObservability {
     else if (error != null) step.span.error(error);
     else step.span.error();
     observe.log(
-        "gen_ai.agent.a2at.step",
+        "step",
         success ? LogSeverity.INFO : LogSeverity.ERROR,
         success ? "step completed" : "step failed",
         attributes,
@@ -118,7 +118,7 @@ public final class WorkflowObservability {
     else if (error != null) workflowSpan.error(error);
     else workflowSpan.error();
     observe.log(
-        "gen_ai.agent.a2at.workflow",
+        "workflow",
         success ? LogSeverity.INFO : LogSeverity.ERROR,
         success ? "workflow completed" : "workflow failed",
         workflowLogAttributes(status),
